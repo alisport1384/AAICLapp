@@ -1,0 +1,149 @@
+package com.aaicl.app;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.AtomicFile;
+import android.view.Gravity;
+import android.view.View;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.content.Context;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+    private static final int BG = Color.rgb(16,21,30), PANEL = Color.rgb(27,35,48), TEXT = Color.rgb(236,242,252), MUTED = Color.rgb(147,161,183), ACCENT = Color.rgb(126,172,255);
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private LinearLayout screen, messages;
+    private ScrollView scroll;
+    private EditText input;
+    private String cloneId;
+    private JSONObject clone;
+    private JSONArray config;
+    private boolean busy;
+
+    @Override public void onCreate(Bundle b) {
+        super.onCreate(b);
+        try (InputStream in = getAssets().open("config.json")) { config = new JSONArray(read(in, 256 * 1024)); }
+        catch (Exception e) { config = new JSONArray(); }
+        showHome();
+    }
+    @Override protected void onDestroy() { io.shutdownNow(); super.onDestroy(); }
+    private int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+    private GradientDrawable shape(int color, int radius) { GradientDrawable d = new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(radius)); return d; }
+    private TextView text(String s, int size, int color) { TextView t = new TextView(this); t.setText(s); t.setTextSize(size); t.setTextColor(color); t.setGravity(Gravity.RIGHT); return t; }
+    private Button button(String s) { Button b = new Button(this); b.setText(s); b.setTextColor(TEXT); b.setTextSize(13); b.setAllCaps(false); b.setBackground(shape(PANEL, 14)); return b; }
+    private LinearLayout row() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.HORIZONTAL); l.setGravity(Gravity.CENTER_VERTICAL); return l; }
+    private LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
+    private void root() { screen = column(); screen.setPadding(dp(18),dp(14),dp(18),dp(12)); screen.setBackgroundColor(BG); setContentView(screen); }
+    private void header(String title, String subtitle) {
+        TextView a=text(title,26,TEXT); a.setTypeface(null,Typeface.BOLD); screen.addView(a);
+        TextView b=text(subtitle,12,MUTED); LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2); p.setMargins(0,dp(4),0,dp(16)); screen.addView(b,p);
+    }
+    private File dir() { File f = new File(getFilesDir(),"clones"); if (!f.isDirectory() && !f.mkdirs()) throw new IllegalStateException("storage unavailable"); return f; }
+    private File cloneFile(String id) { if (id == null || !id.matches("[0-9a-f-]{36}")) throw new IllegalArgumentException("invalid workspace"); return new File(dir(),id+".json"); }
+    private synchronized void save() throws Exception { AtomicFile file = new AtomicFile(cloneFile(cloneId)); FileOutputStream out = file.startWrite(); try { out.write(clone.toString().getBytes(StandardCharsets.UTF_8)); file.finishWrite(out); } catch (Exception e) { file.failWrite(out); throw e; } }
+    private synchronized JSONObject load(String id) throws Exception { AtomicFile f=new AtomicFile(cloneFile(id)); try (InputStream in=f.openRead()) { return new JSONObject(read(in,4*1024*1024)); } }
+    private static String read(InputStream in,int max) throws Exception { ByteArrayOutputStream b=new ByteArrayOutputStream(); byte[] buf=new byte[8192]; int n,total=0; while((n=in.read(buf))!=-1) { total+=n; if(total>max) throw new Exception("response too large"); b.write(buf,0,n); } return b.toString("UTF-8"); }
+    private void toast(String s) { new AlertDialog.Builder(this).setMessage(s).setPositiveButton("باشه",null).show(); }
+    private void showHome() {
+        cloneId=null; clone=null; root(); header("AAICL", "فضای هوشمند شما");
+        Button add=button("＋    ساخت فضای جدید"); add.setTextColor(ACCENT); screen.addView(add,new LinearLayout.LayoutParams(-1,dp(54))); add.setOnClickListener(v->newClone());
+        TextView label=text("فضاهای من",17,TEXT); label.setTypeface(null,Typeface.BOLD); LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2); lp.setMargins(0,dp(24),0,dp(12)); screen.addView(label,lp);
+        ScrollView listScroll=new ScrollView(this); LinearLayout list=column(); listScroll.addView(list); screen.addView(listScroll,new LinearLayout.LayoutParams(-1,0,1));
+        File[] files; try { files=dir().listFiles((d,n)->n.endsWith(".json")); } catch(Exception e) { toast("دسترسی به حافظه ممکن نیست."); return; }
+        if(files==null || files.length==0) { TextView empty=text("هنوز فضایی نساخته‌اید.",14,MUTED); empty.setPadding(0,dp(18),0,0); list.addView(empty); return; }
+        java.util.Arrays.sort(files,(a,b)->Long.compare(b.lastModified(),a.lastModified()));
+        for(File file:files) try {
+            String id=file.getName().substring(0,36); JSONObject item=load(id); Button open=button("←     "+item.optString("name","فضای بدون نام")); open.setGravity(Gravity.RIGHT|Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,dp(60)); p.setMargins(0,0,0,dp(9)); list.addView(open,p); open.setOnClickListener(v->{ try { cloneId=id; clone=load(id); showChat(); } catch(Exception e){ toast("باز کردن فضا ممکن نیست."); } });
+        } catch(Exception ignored) { }
+    }
+    private void newClone() {
+        EditText name=new EditText(this); name.setSingleLine(); name.setHint("نام فضا");
+        new AlertDialog.Builder(this).setTitle("فضای جدید").setView(name).setNegativeButton("انصراف",null).setPositiveButton("ساخت",(d,w)->{
+            String n=name.getText().toString().trim(); if(n.isEmpty()) { toast("نام فضا را وارد کنید."); return; }
+            try { cloneId=UUID.randomUUID().toString(); clone=new JSONObject().put("name",n).put("memory","").put("messages",new JSONArray()); save(); showChat(); } catch(Exception e) { toast("ذخیره فضا ممکن نیست."); }
+        }).show();
+    }
+    private void showChat() {
+        root(); LinearLayout top=row(); Button back=button("‹"); top.addView(back,new LinearLayout.LayoutParams(dp(50),dp(44))); back.setOnClickListener(v->showHome());
+        TextView title=text(clone.optString("name"),19,TEXT); title.setTypeface(null,Typeface.BOLD); top.addView(title,new LinearLayout.LayoutParams(0,-2,1)); Button memory=button("فضای کار"); top.addView(memory,new LinearLayout.LayoutParams(dp(92),dp(44))); memory.setOnClickListener(v->editMemory()); screen.addView(top);
+        TextView status=text("گفتگو",12,MUTED); LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(-1,-2); sp.setMargins(0,dp(10),0,dp(10)); screen.addView(status,sp);
+        scroll=new ScrollView(this); messages=column(); scroll.addView(messages); screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1)); renderMessages();
+        LinearLayout compose=row(); input=new EditText(this); input.setTextColor(TEXT); input.setHintTextColor(MUTED); input.setHint("پیام خود را بنویسید..."); input.setTextSize(15); input.setMinLines(1); input.setMaxLines(4); input.setPadding(dp(14),dp(8),dp(14),dp(8)); input.setBackground(shape(PANEL,18)); compose.addView(input,new LinearLayout.LayoutParams(0,-2,1)); Button send=button("ارسال"); send.setTextColor(ACCENT); LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(dp(74),dp(50)); bp.setMargins(dp(8),0,0,0); compose.addView(send,bp); screen.addView(compose); send.setOnClickListener(v->send());
+    }
+    private void renderMessages() {
+        messages.removeAllViews(); JSONArray h=clone.optJSONArray("messages"); if(h==null) return;
+        for(int i=0;i<h.length();i++) { JSONObject m=h.optJSONObject(i); if(m==null) continue; boolean user="user".equals(m.optString("role")); TextView t=text(m.optString("content"),15,TEXT); t.setTextIsSelectable(true); t.setPadding(dp(15),dp(12),dp(15),dp(12)); t.setBackground(shape(user?Color.rgb(40,62,92):PANEL,16)); LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2); p.setMargins(user?dp(24):0,0,user?0:dp(24),dp(10)); messages.addView(t,p); }
+        scroll.post(()->scroll.fullScroll(View.FOCUS_DOWN));
+    }
+    private void editMemory() {
+        EditText edit=new EditText(this); edit.setGravity(Gravity.TOP|Gravity.RIGHT); edit.setText(clone.optString("memory","")); edit.setMinLines(6); edit.setMaxLines(14);
+        new AlertDialog.Builder(this).setTitle("فضای کار").setView(edit).setNegativeButton("انصراف",null).setPositiveButton("ذخیره",(d,w)->{
+            try { clone.put("memory",edit.getText().toString()); save(); } catch(Exception e) { toast("ذخیره ممکن نیست."); }
+        }).show();
+    }
+    private void send() {
+        if(busy || clone==null) return; String message=input.getText().toString().trim(); if(message.isEmpty()) return;
+        final String current=cloneId; final JSONObject snapshot;
+        try { snapshot=new JSONObject(clone.toString()); } catch(Exception e){toast("خواندن فضا ممکن نیست.");return;}
+        busy=true; input.setEnabled(false);
+        io.execute(()->{
+            try {
+                JSONObject answer=call(snapshot,message); String reply=answer.optString("answer",""); if(reply.isEmpty()) throw new Exception("empty response");
+                main.post(()->{ busy=false; if(!current.equals(cloneId)) return; try { JSONArray h=clone.getJSONArray("messages"); h.put(new JSONObject().put("role","user").put("content",message)); h.put(new JSONObject().put("role","assistant").put("content",reply)); save(); input.setText(""); input.setEnabled(true); renderMessages(); } catch(Exception e){input.setEnabled(true);toast("ذخیره پاسخ ممکن نیست.");} });
+            } catch(Exception e) { main.post(()->{busy=false; if(current.equals(cloneId)){input.setEnabled(true);toast("ارتباط با سرویس برقرار نشد. دوباره تلاش کنید.");}}); }
+        });
+    }
+    private JSONObject call(JSONObject state,String message) throws Exception {
+        JSONArray history=state.optJSONArray("messages"); JSONObject body=new JSONObject().put("message",message).put("history",history==null?new JSONArray():history).put("mode","normal");
+        String memory=state.optString("memory",""); if(!memory.isEmpty()) body.put("message","اطلاعات فضای کار:\n"+memory+"\n\nدرخواست:\n"+message);
+        byte[] data=body.toString().getBytes(StandardCharsets.UTF_8); Exception last=null;
+        android.content.SharedPreferences prefs=getSharedPreferences("routing",MODE_PRIVATE);
+        long now=System.currentTimeMillis();
+        for(int i=0;i<config.length();i++) {
+            if(prefs.getLong("cooldown_"+i,0)>now) continue;
+            JSONObject entry=config.getJSONObject(i); HttpURLConnection c=null;
+            try {
+                URL url=new URL(entry.getString("url")); if(!"https".equals(url.getProtocol())) throw new IllegalArgumentException("HTTPS required");
+                c=(HttpURLConnection)url.openConnection(); c.setInstanceFollowRedirects(false); c.setConnectTimeout(15000); c.setReadTimeout(90000); c.setRequestMethod("POST"); c.setRequestProperty("User-Agent","AAICLapp/1.0"); c.setRequestProperty("Content-Type","application/json; charset=utf-8"); c.setRequestProperty("X-API-Key",entry.getString("key")); c.setDoOutput(true); c.setFixedLengthStreamingMode(data.length);
+                try(java.io.OutputStream out=c.getOutputStream()) { out.write(data); }
+                int code=c.getResponseCode();
+                if(code==429 || code==500 || code==502 || code==503 || code==504) {
+                    long delay=60000; String retry=c.getHeaderField("Retry-After");
+                    if(code==429 && retry!=null) try {delay=Math.max(1000,Math.min(86400000,Long.parseLong(retry.trim())*1000));} catch(NumberFormatException ignored) {}
+                    prefs.edit().putLong("cooldown_"+i,System.currentTimeMillis()+delay).apply(); last=new Exception("service unavailable"); continue;
+                }
+                if(code<200 || code>=300) throw new IllegalArgumentException("request rejected");
+                try(InputStream in=c.getInputStream()){return new JSONObject(read(in,8*1024*1024));}
+            } catch(java.net.ConnectException | java.net.UnknownHostException e) {
+                prefs.edit().putLong("cooldown_"+i,System.currentTimeMillis()+60000).apply(); last=e;
+            } finally {if(c!=null)c.disconnect();}
+        }
+        throw last==null?new Exception("not configured or unavailable"):last;
+    }
+
+    @Override public void onBackPressed() { if(cloneId!=null && !busy) showHome(); else super.onBackPressed(); }
+}
