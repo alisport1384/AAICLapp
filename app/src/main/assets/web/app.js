@@ -256,6 +256,11 @@
   }
 
   async function loadConfig() {
+    // a bundled page may inline the configuration (used by the desktop preview)
+    if (window.__AAICL_CONFIG__ && Array.isArray(window.__AAICL_CONFIG__.models) && window.__AAICL_CONFIG__.models.length) {
+      setConfig(window.__AAICL_CONFIG__, 'build');
+      return;
+    }
     var saved = lsGet('aaicl.config', null);
     if (saved && Array.isArray(saved.models) && saved.models.length) {
       setConfig(saved, 'device');
