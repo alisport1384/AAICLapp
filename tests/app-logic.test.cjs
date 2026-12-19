@@ -152,4 +152,48 @@ test('toolSummary reports success and failure states', () => {
   assert.ok(app.toolSummary({ tool: 'ws_read', ok: false, error: 'فایل پیدا نشد.' }).indexOf('ناموفق') >= 0);
 });
 
+
+// ---------------------------------------------------------------- image pre-check guard
+test('detects a genuine image request', () => {
+  assert.strictEqual(app.wantsImageRequest('یک تصویر از غروب کنار دریا بساز'), true);
+  assert.strictEqual(app.wantsImageRequest('draw me a cat please'), true);
+  assert.strictEqual(app.wantsImageRequest('generate an image of a robot'), true);
+});
+
+test('does not treat ordinary text as an image request', () => {
+  assert.strictEqual(app.wantsImageRequest('یک فایل plan.md بساز با سه مرحله'), false);
+  assert.strictEqual(app.wantsImageRequest('ساختار پروژه را توضیح بده'), false);
+  assert.strictEqual(app.wantsImageRequest(''), false);
+});
+
+test('neutralizer removes the server keyword pattern while keeping code fences intact', () => {
+  const serverPattern = /(?:عکس|تصویر|نقاشی|طرح|پوستر)[\s\S]{0,80}?(?:بساز|بکش|تولید|ساخت|ایجاد)/i;
+  const raw = '## مرحله ۱: طراحی طرح کسب‌وکار و ساخت فروشگاه اینترنتی';
+  assert.ok(serverPattern.test(raw), 'fixture must trigger the server pattern');
+  const clean = app.neutralizeImageTriggers(raw);
+  assert.ok(!serverPattern.test(clean), 'neutralised text must not trigger the pattern');
+  assert.ok(/ط[\u200c]?رح کسب[\u200c]*وکار/.test(clean), 'visible text must be preserved');
+
+  const fenced = 'real request\n```python\nprint("image create draw")\n```';
+  assert.ok(app.neutralizeImageTriggers(fenced).indexOf('```python\nprint("image create draw")\n```') >= 0);
+});
+
+test('neutralizer strips English triggers outside code', () => {
+  const out = app.neutralizeImageTriggers('please create a plan and generate notes');
+  assert.ok(!/(?:create|generate)/i.test(out.replace(/[\u200b]/g, ' ')));
+});
+
+
+test('an echoed result block is never executed as a new tool call', () => {
+  const echoed = '```aaicl-result\n{"tool":"ws_list","ok":true,"entries":[]}\n```\nفایل ساخته شد.';
+  assert.strictEqual(app.parseToolBlocks(echoed).length, 0);
+});
+
+test('a raw tool object survives when it is surrounded by text', () => {
+  const text = 'باشه. {"tool":"ws_mkdir","args":{"path":"notes"}} انجام شد.';
+  const calls = app.parseToolBlocks(text);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].args.path, 'notes');
+});
+
 console.log('\n' + passed + ' checks passed');

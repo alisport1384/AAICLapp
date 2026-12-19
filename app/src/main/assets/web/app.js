@@ -553,14 +553,16 @@
       return calls.length > 0;
     });
     if (!calls.length) {
-      // tolerate a raw JSON object named "tool" without a fence
-      var anchor = text.search(/"tool"\s*:\s*"ws_[a-z_]+"/i);
+      // tolerate a raw JSON object named "tool" without a fence, but never
+      // re-read an echoed result block as a new instruction
+      var stripped = String(text || '').replace(/```[\s\S]*?```/g, ' ');
+      var anchor = stripped.search(/"tool"\s*:\s*"ws_[a-z_]+"/i);
       if (anchor >= 0) {
-        var start = text.lastIndexOf('{', anchor);
+        var start = stripped.lastIndexOf('{', anchor);
         if (start >= 0) {
           var depth = 0, inString = false, escaped = false, end = -1;
-          for (var i = start; i < text.length; i++) {
-            var ch = text.charAt(i);
+          for (var i = start; i < stripped.length; i++) {
+            var ch = stripped.charAt(i);
             if (inString) {
               if (escaped) escaped = false;
               else if (ch === '\\') escaped = true;
@@ -572,7 +574,7 @@
             else if (ch === '}') { depth--; if (depth === 0) { end = i; break; } }
           }
           if (end > start) {
-            var p2 = tryParseTool(text.slice(start, end + 1));
+            var p2 = tryParseTool(stripped.slice(start, end + 1));
             if (p2) calls.push(p2);
           }
         }
@@ -867,8 +869,9 @@
       html += '<details class="msg-think"><summary>💭 تفکر مدل</summary><div class="body">' + esc(m.thinking) + '</div></details>';
     }
     html += '<div class="msg ' + (isUser ? 'user' : 'assistant') + '"><div class="bubble">' + md.html + '</div>';
-    if (m.images && m.images.length) {
-      html += '<div class="msg-images">' + m.images.map(function (src) {
+    var imgs = m.images && m.images.length ? m.images : (m.image ? [m.image] : []);
+    if (imgs.length) {
+      html += '<div class="msg-images">' + imgs.map(function (src) {
         return '<img src="' + esc(src) + '" alt="">';
       }).join('') + '</div>';
     }
@@ -952,16 +955,60 @@
     scrollChatToEnd();
   }
 
+
+  // ------------------------------------------------------------------ server pre-check guard
+  // The service runs a keyword pre-check on the whole incoming message: if it
+  // sees an image-ish noun near a creation verb it skips the agent and returns
+  // a generated picture. That misfires on ordinary Persian text (e.g. "طرح
+  // کسب‌وکار بساز"). These helpers detect genuine image requests and otherwise
+  // break the keyword match with zero-width joiners outside code fences.
+  var IMG_NOUN = '(?:عکس|تصویر|نقاشی|طرح|پوستر|illustration|image|picture|photo)';
+  var IMG_VERB = '(?:بساز|بکش|تولید|درست کن|نشون بده|نمایش بده|به صورت|ساخت|ایجاد|draw|sketch|paint|show me|make me|render|generate|create)';
+  var IMG_VERB_LATIN = '(?:draw|sketch|paint|show me|make me|render|generate|create)';
+  var FA_BREAK_WORDS = ['به صورت', 'نشون بده', 'نمایش بده', 'درست کن', 'بساز', 'بکش', 'تولید', 'ساخت', 'ایجاد', 'طرح', 'طرح', 'عکس', 'تصویر', 'نقاشی', 'پوستر', 'کسب‌وکار'];
+  var EN_BREAK_WORDS = ['illustration', 'picture', 'generate', 'create', 'image', 'photo', 'draw', 'show me', 'make me'];
+
+  function wantsImageRequest(text) {
+    var t = String(text || '');
+    var near1 = new RegExp(IMG_NOUN + '[\\s\\S]{0,30}?' + IMG_VERB, 'i');
+    var near2 = new RegExp(IMG_VERB_LATIN + '[\\s\\S]{0,30}?' + '(?:' + IMG_NOUN + '|cat|dog|girl|boy|city|landscape|scene|sunset|robot|car|house|tree|flower)', 'i');
+    var near3 = new RegExp(IMG_NOUN + '[\\s\\S]{0,30}?' + IMG_VERB_LATIN, 'i');
+    return near1.test(t) || near2.test(t) || near3.test(t);
+  }
+
+  function breakWord(word, joiner) {
+    var chars = Array.from(word);
+    if (chars.length < 3) return word;
+    var mid = Math.max(1, Math.floor(chars.length / 2));
+    return chars.slice(0, mid).join('') + joiner + chars.slice(mid).join('');
+  }
+
+  function neutralizeImageTriggers(text) {
+    var source = String(text == null ? '' : text);
+    var parts = source.split(/(```[\s\S]*?```)/g);
+    return parts.map(function (part, index) {
+      if (index % 2 === 1) return part; // leave fenced code untouched
+      var out = part;
+      FA_BREAK_WORDS.forEach(function (word) { out = out.split(word).join(breakWord(word, '\u200c')); });
+      EN_BREAK_WORDS.forEach(function (word) {
+        out = out.replace(new RegExp(word, 'gi'), function (match) { return breakWord(match, '\u200b'); });
+      });
+      return out;
+    }).join('');
+  }
+
   // ------------------------------------------------------------------ chat pipeline
   function chatSystemContext() {
     var parts = [];
-    if (state.clone && state.clone.prompt) parts.push('دستور پایه فضای کاری («' + state.clone.name + '»):\n' + state.clone.prompt);
+    if (state.clone && state.clone.prompt) parts.push('دستور پایه فضای کاری («' + state.clone.name + '»):\n' + neutralizeImageTriggers(state.clone.prompt));
     parts.push(toolPreamble());
     return parts.join('\n\n');
   }
 
   function historyForApi() {
-    var messages = (state.clone && state.clone.messages) || [];
+    var messages = ((state.clone && state.clone.messages) || []).slice();
+    // the message being sent right now is passed separately; avoid sending it twice
+    if (messages.length && messages[messages.length - 1].role === 'user') messages.pop();
     var out = [];
     messages.slice(-14).forEach(function (m) {
       var content = m.role === 'user' ? m.content : stripToolBlocks(m.content);
@@ -993,7 +1040,7 @@
     try {
     if (!opts.hideUser) {
       var userMessage = { role: 'user', content: text, at: Date.now() };
-      if (attachedImage) userMessage.image = attachedImage;
+      if (attachedImage) userMessage.images = [attachedImage];
       state.clone.messages.push(userMessage);
       appendLiveUserBubble(text, attachedImage);
     }
@@ -1016,6 +1063,10 @@
       var answer = stripToolBlocks(outcome.answer || '');
       if (outcome.thinking) thinkingParts.push(outcome.thinking);
       var extraImages = outcome.images || [];
+      if (!answer && !extraImages.length) {
+        var lastTool = toolsUsed.length ? toolsUsed[toolsUsed.length - 1] : null;
+        answer = lastTool ? ('انجام شد: ' + (lastTool.label || '')) : 'پاسخی دریافت نشد؛ دوباره تلاش کن.';
+      }
       var assistantMessage = {
         role: 'assistant',
         content: answer || (extraImages.length ? 'تصویر آماده شد.' : ''),
@@ -1048,24 +1099,29 @@
   /** Runs the multi-round loop: model answer → local tool execution → continue. */
   async function runChatLoop(userText, attachedImage, onTool, onPartial) {
     var MAX_ROUNDS = 6;
+    window.__aaiclLastLoop = null;
     var lastAnswer = '';
     var lastThinking = '';
     var images = [];
     var transcript = '';
     var round = 0;
     var currentText = userText;
+    var visionNote = '';
+    var visionDone = false;
+    var nudged = false;
 
     while (round < MAX_ROUNDS) {
       round++;
-      var message, mode, timeout = 120000;
-      if (attachedImage && round === 1) {
+      var timeout = 120000;
+      if (attachedImage && round === 1 && !visionDone) {
         // route the first turn of an image message through the vision endpoint
         var visionOutcome = await callVisionEndpoint(userText || 'این تصویر را تحلیل کن.', attachedImage);
         if (!visionOutcome.ok) return visionOutcome;
-        message = visionOutcome.text;
+        visionNote = String(visionOutcome.text || '');
         if (visionOutcome.image) images.push(visionOutcome.image);
+        visionDone = true;
       }
-      var builtMessage = buildOutgoingMessage(currentText, transcript, attachedImage && round === 1 ? attachedImage : null);
+      var builtMessage = buildOutgoingMessage(currentText, transcript, visionNote);
       var res = await Router.request(function (model) {
         return {
           url: apiUrl(model, model.path),
@@ -1078,6 +1134,7 @@
       }, { timeout: timeout, sideEffect: false });
 
       if (!res.ok) {
+        window.__aaiclLastLoop = { round: round, error: res.error, code: res.code, at: Date.now() };
         if (res.code === 'auth' || res.code === 'quota' || res.code === 'capacity' || res.code === 'server' || res.code === 'network' || res.code === 'timeout' || res.code === 'unavailable') {
           // Router already tried every configured model.
           return { ok: false, error: res.error || 'ارتباط با سرویس برقرار نشد.' };
@@ -1085,6 +1142,9 @@
         return { ok: false, error: res.error || 'خطای سرویس' };
       }
       var data = res.data || {};
+      window.__aaiclLoopRounds = (window.__aaiclLoopRounds || 0) + 1;
+      window.__aaiclLastLoop = { round: round, answerLen: String(data.answer || '').length, tools: data.tools || [],
+        hasImage: !!data.image, ms: Date.now() };
       if (data.error) return { ok: false, error: String(data.error) };
       if (data.image) images.push(data.image);
       var answer = String(data.answer || '');
@@ -1094,6 +1154,12 @@
 
       var toolCalls = parseToolBlocks(answer);
       if (!toolCalls.length) {
+        if (!stripToolBlocks(answer) && !answer.trim() && round < MAX_ROUNDS && !nudged) {
+          // the model returned nothing usable; ask once more before giving up
+          nudged = true;
+          transcript += '\n[یادآوری] پاسخی نرسید. پاسخ نهایی را به زبان کاربر و بدون بلوک ابزار بنویس.';
+          continue;
+        }
         onPartial(answer);
         return { ok: true, answer: answer, thinking: lastThinking, images: images };
       }
@@ -1115,10 +1181,18 @@
     return { ok: true, answer: lastAnswer, thinking: lastThinking, images: images };
   }
 
-  function buildOutgoingMessage(userText, transcript, imageDataUrl) {
+  function buildOutgoingMessage(userText, transcript, visionNote) {
+    var allowImage = wantsImageRequest(userText);
     var pieces = [chatSystemContext()];
-    pieces.push('[درخواست کاربر]\n' + (userText || ''));
-    if (transcript) pieces.push('[نتیجه ابزارهای اجراشده تا این لحظه]' + transcript + '\n[ادامه بده]');
+    var requestText = String(userText || '');
+    pieces.push('[درخواست کاربر]\n' + (allowImage ? requestText : neutralizeImageTriggers(requestText)));
+    if (visionNote) {
+      pieces.push('[تحلیل نگارهٔ پیوست‌شده توسط مدل بینایی]\n' + neutralizeImageTriggers(visionNote).slice(0, 4000) +
+        '\n(این متن از خود نگاره استخراج شده است؛ بر اساس آن به درخواست کاربر پاسخ بده.)');
+    }
+    if (transcript) {
+      pieces.push('[نتیجه ابزارهای اجراشده تا این لحظه]' + neutralizeImageTriggers(transcript) + '\n[ادامه بده]');
+    }
     return pieces.join('\n\n');
   }
 
@@ -1998,7 +2072,9 @@
       renderMarkdown: renderMarkdown,
       normalizeModel: normalizeModel,
       toolSummary: toolSummary,
-      fmtBytes: fmtBytes
+      fmtBytes: fmtBytes,
+      wantsImageRequest: wantsImageRequest,
+      neutralizeImageTriggers: neutralizeImageTriggers
     };
   }
 

@@ -208,7 +208,16 @@ public final class WorkspaceStore {
                     row.put("content", clip(message.optString("content", ""), 20000));
                     if (message.has("thinking")) row.put("thinking", clip(message.optString("thinking", ""), 6000));
                     if (message.has("tools")) row.put("tools", message.optJSONArray("tools"));
-                    if (message.has("image")) row.put("image", clip(message.optString("image", ""), 200000));
+                    JSONArray images = message.optJSONArray("images");
+                    if (images != null && images.length() > 0) {
+                        JSONArray kept = new JSONArray();
+                        for (int k = 0; k < images.length() && k < 3; k++) {
+                            kept.put(clip(images.optString(k, ""), 300000));
+                        }
+                        row.put("images", kept);
+                    } else if (message.has("image")) {
+                        row.put("image", clip(message.optString("image", ""), 300000));
+                    }
                     if (message.has("imagePath")) row.put("imagePath", clip(message.optString("imagePath", ""), 500));
                     if (message.has("codes")) row.put("codes", message.optJSONArray("codes"));
                     if (message.has("notebooks")) row.put("notebooks", message.optJSONArray("notebooks"));
