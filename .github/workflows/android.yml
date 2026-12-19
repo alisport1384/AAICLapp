@@ -29,15 +29,16 @@ jobs:
           ANDROID_DEBUG_KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
         run: |
           test -n "$ANDROID_DEBUG_KEYSTORE" || { echo 'ANDROID_DEBUG_KEYSTORE is missing'; exit 1; }
-          mkdir -p "$HOME/.android"
-          printf '%s' "$ANDROID_DEBUG_KEYSTORE" | base64 --decode > "$HOME/.android/debug.keystore"
-          chmod 600 "$HOME/.android/debug.keystore"
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE" | base64 --decode > "$RUNNER_TEMP/aaicl-debug.keystore"
+          chmod 600 "$RUNNER_TEMP/aaicl-debug.keystore"
       - name: Test workspace file isolation
         run: |
           mkdir -p "$RUNNER_TEMP/workspace-test"
           javac -encoding UTF-8 -d "$RUNNER_TEMP/workspace-test" app/src/main/java/com/aaicl/app/WorkspaceFiles.java app/src/testSupport/java/com/aaicl/app/WorkspaceFilesTest.java
           java -cp "$RUNNER_TEMP/workspace-test" com.aaicl.app.WorkspaceFilesTest
       - name: Build debug APK
+        env:
+          AAICL_DEBUG_KEYSTORE: ${{ runner.temp }}/aaicl-debug.keystore
         run: gradle --no-daemon testDebugUnitTest assembleDebug
       - uses: actions/upload-artifact@v4
         with:

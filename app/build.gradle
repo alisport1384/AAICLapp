@@ -4,5 +4,8 @@ android {
     namespace 'com.aaicl.app'
     compileSdk 35
     defaultConfig { applicationId 'com.aaicl.app'; minSdk 23; targetSdk 35; versionCode 1; versionName '1.0' }
+    if (System.getenv("AAICL_DEBUG_KEYSTORE")) {
+        signingConfigs.debug.storeFile = file(System.getenv("AAICL_DEBUG_KEYSTORE"))
+    }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
