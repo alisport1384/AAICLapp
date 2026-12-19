@@ -213,6 +213,14 @@ public class MainActivity extends Activity implements NativeBridge.Host {
         }
     }
 
+    private void emitPickCancelled(String kind) {
+        try {
+            bridge.emitEvent("pick", new org.json.JSONObject().put("kind", kind).put("cancelled", true));
+        } catch (Exception ignored) {
+            // the picker was not opened; the page stays in its previous state
+        }
+    }
+
     @Override
     public void launchDocumentPicker(int requestCode) {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -222,7 +230,7 @@ public class MainActivity extends Activity implements NativeBridge.Host {
         try {
             startActivityForResult(intent, requestCode);
         } catch (Exception e) {
-            bridge.emitEvent("pick", new org.json.JSONObject().put("kind", "document").put("cancelled", true));
+            emitPickCancelled("document");
         }
     }
 
@@ -235,7 +243,7 @@ public class MainActivity extends Activity implements NativeBridge.Host {
         try {
             startActivityForResult(Intent.createChooser(intent, "انتخاب تصویر"), requestCode);
         } catch (Exception e) {
-            bridge.emitEvent("pick", new org.json.JSONObject().put("kind", "image").put("cancelled", true));
+            emitPickCancelled("image");
         }
     }
 

@@ -90,18 +90,18 @@ public final class NativeBridge {
                     tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                         @Override
                         public void onStart(String utteranceId) {
-                            emitEvent("tts", new JSONObject().put("state", "start").put("id", utteranceId));
+                            emitTtsState("start", utteranceId);
                         }
 
                         @Override
                         public void onDone(String utteranceId) {
-                            emitEvent("tts", new JSONObject().put("state", "done").put("id", utteranceId));
+                            emitTtsState("done", utteranceId);
                         }
 
                         @Override
                         @SuppressWarnings("deprecation")
                         public void onError(String utteranceId) {
-                            emitEvent("tts", new JSONObject().put("state", "error").put("id", utteranceId));
+                            emitTtsState("error", utteranceId);
                         }
                     });
                 }
@@ -112,26 +112,65 @@ public final class NativeBridge {
         }
     }
 
+    /**
+     * Enumerates installed TTS voices. The nested Voice type is not present in
+     * every compile-time android.jar, so this goes through reflection and
+     * degrades to an empty list instead of failing to compile.
+     */
     private JSONArray ttsVoices() {
         JSONArray rows = new JSONArray();
         if (tts == null || !ttsReady) return rows;
-        try {
-            List<TextToSpeech.Voice> voices = tts.getVoices();
-            if (voices == null) return rows;
-            for (TextToSpeech.Voice voice : voices) {
+        for (Object voice : rawVoices()) {
+            try {
+                Class<?> type = voice.getClass();
+                Object locale = type.getMethod("getLocale").invoke(voice);
+                String name = String.valueOf(type.getMethod("getName").invoke(voice));
+                String tag = locale instanceof Locale ? ((Locale) locale).toLanguageTag() : "";
+                String language = locale instanceof Locale ? ((Locale) locale).getLanguage() : "";
+                boolean network = Boolean.TRUE.equals(type.getMethod("isNetworkConnectionRequired").invoke(voice));
                 JSONObject row = new JSONObject();
-                Locale locale = voice.getLocale();
-                row.put("name", voice.getName());
-                row.put("locale", locale == null ? "" : locale.toLanguageTag());
-                row.put("language", locale == null ? "" : locale.getLanguage());
-                row.put("farsi", locale != null && "fa".equals(locale.getLanguage()));
-                row.put("network", voice.isNetworkConnectionRequired());
+                row.put("name", name);
+                row.put("locale", tag);
+                row.put("language", language);
+                row.put("farsi", "fa".equals(language));
+                row.put("network", network);
                 rows.put(row);
+            } catch (Throwable ignored) {
+                // a voice we cannot describe is skipped
             }
-        } catch (Exception ignored) {
-            // empty voice list is reported as-is
         }
         return rows;
+    }
+
+    private java.util.List<Object> rawVoices() {
+        java.util.List<Object> out = new java.util.ArrayList<>();
+        if (tts == null) return out;
+        try {
+            Object result = tts.getClass().getMethod("getVoices").invoke(tts);
+            if (result instanceof Iterable) {
+                for (Object voice : (Iterable<?>) result) {
+                    if (voice != null) out.add(voice);
+                }
+            }
+        } catch (Throwable ignored) {
+            // engine without getVoices: the default voice is used
+        }
+        return out;
+    }
+
+    /** Applies a voice chosen in the UI. Returns false when it is unavailable. */
+    private boolean applyVoice(String voiceName) {
+        if (voiceName == null || voiceName.isEmpty()) return false;
+        for (Object voice : rawVoices()) {
+            try {
+                if (!voiceName.equals(String.valueOf(voice.getClass().getMethod("getName").invoke(voice)))) continue;
+                tts.getClass().getMethod("setVoice", voice.getClass()).invoke(tts, voice);
+                return true;
+            } catch (Throwable ignored) {
+                // keep looking for a usable match
+            }
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------ JS interface
@@ -161,14 +200,38 @@ public final class NativeBridge {
         });
     }
 
+    private void emitPickCancelled(String kind) {
+        try {
+            emitEvent("pick", new JSONObject().put("kind", kind).put("cancelled", true));
+        } catch (Exception ignored) {
+            // picker dismissed; nothing else to report
+        }
+    }
+
+    private void emitTtsState(String state, String utteranceId) {
+        try {
+            emitEvent("tts", new JSONObject().put("state", state).put("id", utteranceId));
+        } catch (Exception ignored) {
+            // progress events are best effort
+        }
+    }
+
+    private void emitSimpleEvent(String name, String key, Object value) {
+        try {
+            emitEvent(name, new JSONObject().put(key, value));
+        } catch (Exception ignored) {
+            // best effort
+        }
+    }
+
     /** Lets the host activity hand results back to JS. */
     public void onMicrophonePermissionResult(boolean granted) {
-        emitEvent("microphone", new JSONObject().put("granted", granted));
+        emitSimpleEvent("microphone", "granted", granted);
     }
 
     public void onDocumentPicked(Uri uri) {
         if (uri == null) {
-            emitEvent("pick", new JSONObject().put("kind", "document").put("cancelled", true));
+            emitPickCancelled("document");
             return;
         }
         io.execute(() -> {
@@ -193,7 +256,7 @@ public final class NativeBridge {
 
     public void onImagePicked(Uri uri) {
         if (uri == null) {
-            emitEvent("pick", new JSONObject().put("kind", "image").put("cancelled", true));
+            emitPickCancelled("image");
             return;
         }
         io.execute(() -> {
@@ -268,18 +331,7 @@ public final class NativeBridge {
                         break;
                     }
                     String voiceName = p.optString("voice", "");
-                    if (!voiceName.isEmpty()) {
-                        try {
-                            for (TextToSpeech.Voice voice : tts.getVoices()) {
-                                if (voice.getName().equals(voiceName)) {
-                                    tts.setVoice(voice);
-                                    break;
-                                }
-                            }
-                        } catch (Exception ignored) {
-                            // keep current voice
-                        }
-                    }
+                    if (!voiceName.isEmpty()) applyVoice(voiceName);
                     float rate = (float) Math.max(0.5, Math.min(2.0, p.optDouble("rate", 1.0)));
                     float pitch = (float) Math.max(0.5, Math.min(2.0, p.optDouble("pitch", 1.0)));
                     tts.setSpeechRate(rate);
@@ -431,11 +483,15 @@ public final class NativeBridge {
         } catch (Exception ignored) {
             // ABIs are informational only
         }
-        info.put("sdk", Build.VERSION.SDK_INT);
-        info.put("manufacturer", Build.MANUFACTURER == null ? "" : Build.MANUFACTURER);
-        info.put("model", Build.MODEL == null ? "" : Build.MODEL);
-        info.put("package", activity.getPackageName());
-        info.put("ttsReady", ttsReady);
+        try {
+            info.put("sdk", Build.VERSION.SDK_INT);
+            info.put("manufacturer", Build.MANUFACTURER == null ? "" : Build.MANUFACTURER);
+            info.put("model", Build.MODEL == null ? "" : Build.MODEL);
+            info.put("package", activity.getPackageName());
+            info.put("ttsReady", ttsReady);
+        } catch (Exception ignored) {
+            // remaining fields are informational only
+        }
         return info;
     }
 

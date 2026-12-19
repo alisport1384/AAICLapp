@@ -109,7 +109,7 @@ public final class WorkspaceStore {
                     row.put("createdAt", meta.optLong("createdAt", DEFAULT_CLONE_TIME));
                     row.put("updatedAt", meta.optLong("updatedAt", DEFAULT_CLONE_TIME));
                     row.put("messages", messages == null ? 0 : messages.length());
-                    row.put("files", countFiles(workspaceDir(id)));
+                    row.put("files", countFilesTree(workspaceDir(id)));
                     row.put("preview", preview(meta));
                     result.put(row);
                 } catch (Exception ignored) {
@@ -134,9 +134,17 @@ public final class WorkspaceStore {
     }
 
     public int countFiles(String id) {
+        try {
+            return countFilesTree(workspaceDir(id));
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private int countFilesTree(File dir) {
         int[] counter = new int[] { 0 };
         try {
-            walk(workspaceDir(id), counter);
+            walk(dir, counter);
         } catch (Exception ignored) {
             return 0;
         }
