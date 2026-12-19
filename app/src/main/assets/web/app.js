@@ -1,0 +1,2009 @@
+/* AAICL app UI logic.
+ * Runs inside the Android WebView shell (native bridge: window.AAICLNative)
+ * and also degrades gracefully to a local preview store in a plain browser. */
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------------ utils
+  var $ = function (id) { return document.getElementById(id); };
+  var LS = window.localStorage;
+
+  function lsGet(key, fallback) {
+    try { var raw = LS.getItem(key); return raw == null ? fallback : JSON.parse(raw); }
+    catch (e) { return fallback; }
+  }
+  function lsSet(key, value) {
+    try { LS.setItem(key, JSON.stringify(value)); return true; } catch (e) { return false; }
+  }
+  function fa(n) { return String(n).replace(/[0-9]/g, function (d) { return '۰۱۲۳۴۵۶۷۸۹'[Number(d)]; }); }
+  function esc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return fa(n) + ' ب';
+    if (n < 1024 * 1024) return fa((n / 1024).toFixed(1)) + ' ک‌ب';
+    return fa((n / 1024 / 1024).toFixed(2)) + ' م‌ب';
+  }
+  function timeAgo(ts) {
+    var diff = Math.max(0, Date.now() - Number(ts || 0));
+    var m = Math.floor(diff / 60000);
+    if (m < 1) return 'همین حالا';
+    if (m < 60) return fa(m) + ' دقیقه پیش';
+    var h = Math.floor(m / 60);
+    if (h < 24) return fa(h) + ' ساعت پیش';
+    var d = Math.floor(h / 24);
+    return fa(d) + ' روز پیش';
+  }
+  function toast(text, kind) {
+    var wrap = $('toastWrap');
+    var node = document.createElement('div');
+    node.className = 'toast' + (kind ? ' ' + kind : '');
+    node.textContent = text;
+    wrap.appendChild(node);
+    setTimeout(function () { node.style.opacity = '0'; node.style.transform = 'translateY(6px)'; }, 2200);
+    setTimeout(function () { if (node.parentNode) node.parentNode.removeChild(node); }, 2600);
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function scrollIntoViewSafe(node) {
+    if (!node || typeof node.scrollIntoView !== 'function') return;
+    try { node.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { /* older WebView */ }
+  }
+
+  // ------------------------------------------------------------------ native bridge
+  var bridgeSeq = 0;
+  var bridgePending = {};
+  var eventListeners = {};
+
+  window.__aaiclNativeResolve = function (id, payload) {
+    var cb = bridgePending[id];
+    if (!cb) return;
+    delete bridgePending[id];
+    cb(payload || {});
+  };
+  window.__aaiclNativeEvent = function (name, payload) {
+    (eventListeners[name] || []).forEach(function (fn) {
+      try { fn(payload || {}); } catch (e) { /* listener errors must not break the page */ }
+    });
+  };
+  function onNativeEvent(name, fn) {
+    eventListeners[name] = eventListeners[name] || [];
+    eventListeners[name].push(fn);
+  }
+  function nativeAvailable() { return !!(window.AAICLNative && window.AAICLNative.call); }
+
+  function nativeCall(method, params) {
+    if (!nativeAvailable()) return fallbackCall(method, params);
+    return new Promise(function (resolve) {
+      var id = 'r' + (++bridgeSeq) + '-' + Date.now();
+      var timer = setTimeout(function () {
+        if (bridgePending[id]) { delete bridgePending[id]; resolve({ error: 'زمان پاسخ دستگاه تمام شد.' }); }
+      }, 60000);
+      bridgePending[id] = function (payload) { clearTimeout(timer); resolve(payload); };
+      try { window.AAICLNative.call(id, method, JSON.stringify(params || {})); }
+      catch (e) { clearTimeout(timer); delete bridgePending[id]; resolve({ error: String((e && e.message) || e) }); }
+    });
+  }
+
+  // ---------- browser preview fallback store (not used inside the app shell) ----------
+  var fbSeq = 1;
+  function fbClones() { return lsGet('aaicl.fb.clones', []); }
+  function fbSaveClones(list) { lsSet('aaicl.fb.clones', list); }
+  function fbFiles() { return lsGet('aaicl.fb.files', {}); }
+  function fbSaveFiles(map) { lsSet('aaicl.fb.files', map); }
+  function fbUuid() {
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+      var r = Math.random() * 16 | 0;
+      return (c === 'x' ? r : (r & 3 | 8)).toString(16);
+    });
+  }
+  function fallbackCall(method, params) {
+    params = params || {};
+    return new Promise(function (resolve) {
+      var clones = fbClones(), files = fbFiles();
+      var now = Date.now();
+      switch (method) {
+        case 'app.ping': return resolve({ ok: true });
+        case 'store.list': {
+          return resolve({ clones: clones.map(function (c) {
+            var count = Object.keys(files[c.id] || {}).length;
+            return { id: c.id, name: c.name, createdAt: c.createdAt, updatedAt: c.updatedAt,
+              messages: (c.messages || []).length, files: count, preview: '' };
+          }) });
+        }
+        case 'store.create': {
+          var id = fbUuid();
+          var clone = { id: id, name: (params.name || 'فضای من').trim() || 'فضای من', prompt: params.prompt || '',
+            createdAt: now, updatedAt: now, messages: [] };
+          clones.unshift(clone); fbSaveClones(clones); files[id] = {}; fbSaveFiles(files);
+          return resolve({ clone: clone });
+        }
+        case 'store.read': {
+          var found = clones.filter(function (c) { return c.id === params.id; })[0];
+          return resolve(found ? { clone: found } : { error: 'فضا پیدا نشد.' });
+        }
+        case 'store.update': {
+          var target = clones.filter(function (c) { return c.id === params.id; })[0];
+          if (!target) return resolve({ error: 'فضا پیدا نشد.' });
+          if (params.name != null) target.name = params.name;
+          if (params.prompt != null) target.prompt = params.prompt;
+          target.updatedAt = now; fbSaveClones(clones);
+          return resolve({ clone: target });
+        }
+        case 'store.save': {
+          var t2 = clones.filter(function (c) { return c.id === params.id; })[0];
+          if (!t2) return resolve({ error: 'فضا پیدا نشد.' });
+          t2.messages = params.messages || []; t2.updatedAt = now; fbSaveClones(clones);
+          return resolve({ ok: true });
+        }
+        case 'store.delete': {
+          fbSaveClones(clones.filter(function (c) { return c.id !== params.id; }));
+          delete files[params.id]; fbSaveFiles(files);
+          return resolve({ ok: true });
+        }
+        case 'fs.list': {
+          var map = files[params.id] || {};
+          var prefix = String(params.path || '').replace(/^\/+|\/+$/g, '');
+          var rows = Object.keys(map).filter(function (p) {
+            if (!prefix) return true;
+            return p === prefix ? false : p.indexOf(prefix + '/') === 0;
+          }).map(function (p) { return { path: p, dir: false, bytes: (map[p] || '').length, modified: now }; });
+          return resolve({ entries: rows });
+        }
+        case 'fs.read': {
+          var map2 = files[params.id] || {};
+          return resolve(map2[params.path] != null ? { content: map2[params.path] } : { error: 'فایل پیدا نشد.' });
+        }
+        case 'fs.write': case 'fs.writeBinary': {
+          var map3 = files[params.id] || {};
+          var prev = map3[params.path] || '';
+          map3[params.path] = params.append ? prev + (params.content || '') : (params.content || '[binary]');
+          files[params.id] = map3; fbSaveFiles(files);
+          return resolve({ ok: true, path: params.path, bytes: map3[params.path].length });
+        }
+        case 'fs.mkdir': return resolve({ ok: true, path: params.path });
+        case 'fs.delete': {
+          var map4 = files[params.id] || {};
+          Object.keys(map4).forEach(function (p) {
+            if (p === params.path || p.indexOf(params.path + '/') === 0) delete map4[p];
+          });
+          files[params.id] = map4; fbSaveFiles(files);
+          return resolve({ ok: true });
+        }
+        case 'fs.move': {
+          var map5 = files[params.id] || {};
+          if (map5[params.from] == null) return resolve({ error: 'مسیر مبدأ پیدا نشد.' });
+          map5[params.to] = map5[params.from]; delete map5[params.from];
+          files[params.id] = map5; fbSaveFiles(files);
+          return resolve({ ok: true, to: params.to });
+        }
+        case 'fs.search': {
+          var map6 = files[params.id] || {};
+          var needle = String(params.query || '').toLowerCase();
+          var hits = Object.keys(map6).filter(function (p) {
+            return p.toLowerCase().indexOf(needle) >= 0 || String(map6[p]).toLowerCase().indexOf(needle) >= 0;
+          }).map(function (p) { return { path: p, bytes: String(map6[p]).length, snippet: String(map6[p]).slice(0, 120) }; });
+          return resolve({ hits: hits });
+        }
+        case 'fs.stats': {
+          var map7 = files[params.id] || {};
+          var bytes = Object.keys(map7).reduce(function (a, k) { return a + String(map7[k]).length; }, 0);
+          return resolve({ files: Object.keys(map7).length, folders: 0, bytes: bytes });
+        }
+        case 'backup.export':
+          return resolve({ json: JSON.stringify({ format: 'aaiicl-backup-1', clones: clones }, null, 2) });
+        case 'backup.import': return resolve({ error: 'بازیابی فقط در اپ ممکن است.' });
+        case 'device.info':
+          return resolve({ versionName: 'preview', versionCode: 0, sdk: 0, manufacturer: 'browser', model: 'preview',
+            package: 'preview', abis: [], ttsReady: false });
+        case 'tts.isReady': return resolve({ ready: !!window.speechSynthesis, initializing: false });
+        case 'tts.voices':
+          return resolve({ ready: !!window.speechSynthesis, voices: (window.speechSynthesis ? window.speechSynthesis.getVoices() : [])
+            .map(function (v) { return { name: v.name, locale: v.lang, language: (v.lang || '').slice(0, 2), farsi: /^fa/.test(v.lang || ''), network: v.localService === false }; }) });
+        case 'tts.speak': {
+          if (!window.speechSynthesis) return resolve({ ok: false, error: 'موتور صوتی در این محیط نیست.' });
+          try {
+            window.speechSynthesis.cancel();
+            var u = new SpeechSynthesisUtterance(params.text || '');
+            u.lang = 'fa-IR'; u.rate = Number(params.rate) || 1;
+            window.speechSynthesis.speak(u);
+            return resolve({ ok: true });
+          } catch (e) { return resolve({ ok: false, error: String(e) }); }
+        }
+        case 'tts.stop':
+          if (window.speechSynthesis) window.speechSynthesis.cancel();
+          return resolve({ ok: true });
+        case 'pick.document': case 'pick.image':
+          toast('انتخاب فایل فقط در اپ ممکن است.');
+          return resolve({ requested: false });
+        default: return resolve({ error: 'متد پشتیبانی نمی‌شود: ' + method });
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------ config & models
+  var DEFAULT_CONFIG = { format: 'aaiicl-config-1', models: [] };
+  var config = DEFAULT_CONFIG;
+  var configSource = 'none';
+
+  function normalizeModel(raw, index) {
+    if (!raw || typeof raw !== 'object') return null;
+    var origin = String(raw.origin || '').replace(/\/+$/, '');
+    if (!/^https:\/\//.test(origin)) return null;
+    var path = String(raw.path || '').trim();
+    if (!path) return null;
+    if (path.charAt(0) !== '/') path = '/' + path;
+    var key = String(raw.key || '').trim();
+    if (!key) return null;
+    return { index: index, label: String(raw.label || (index + 1)), origin: origin, path: path, key: key };
+  }
+
+  function setConfig(rawCfg, source) {
+    var models = [];
+    if (rawCfg && Array.isArray(rawCfg.models)) {
+      rawCfg.models.forEach(function (m, i) {
+        var normalized = normalizeModel(m, i);
+        if (normalized) models.push(normalized);
+      });
+    }
+    config = { format: 'aaiicl-config-1', models: models };
+    configSource = source || 'none';
+    updateModelChip();
+    renderConfigFields();
+    renderModelStatus();
+  }
+
+  async function loadConfig() {
+    var saved = lsGet('aaicl.config', null);
+    if (saved && Array.isArray(saved.models) && saved.models.length) {
+      setConfig(saved, 'device');
+      return;
+    }
+    try {
+      var res = await fetch('config.json', { cache: 'no-store' });
+      if (res.ok) {
+        var data = await res.json();
+        if (data && Array.isArray(data.models) && data.models.length) {
+          setConfig(data, 'build');
+          return;
+        }
+      }
+    } catch (e) { /* no bundled config */ }
+    setConfig(DEFAULT_CONFIG, 'none');
+  }
+
+  function saveConfigFromFields() {
+    var rows = document.querySelectorAll('[data-cfg-model]');
+    var models = [];
+    rows.forEach(function (row) {
+      var i = row.getAttribute('data-cfg-model');
+      var origin = (row.querySelector('[data-cfg-origin]').value || '').trim();
+      var path = (row.querySelector('[data-cfg-path]').value || '').trim();
+      var key = (row.querySelector('[data-cfg-key]').value || '').trim();
+      if (!origin || !path || !key) return;
+      models.push({ label: String(Number(i) + 1), origin: origin, path: path, key: key });
+    });
+    if (!models.length) { toast('حداقل یک مدل کامل لازم است.', 'err'); return; }
+    lsSet('aaicl.config', { format: 'aaiicl-config-1', models: models });
+    setConfig({ models: models }, 'device');
+    Router.resetAll();
+    toast('پیکربندی ذخیره شد.', 'ok');
+  }
+
+  function renderConfigFields() {
+    var host = $('modelConfigFields');
+    if (!host) return;
+    var html = '';
+    for (var i = 0; i < 3; i++) {
+      var m = config.models[i] || { origin: '', path: '', key: '' };
+      html += '<div class="card" style="padding:12px;gap:9px;background:rgba(148,180,255,0.04)" data-cfg-model="' + i + '">' +
+        '<h3 style="font-size:13px">مدل ' + fa(i + 1) + '</h3>' +
+        '<div class="field"><label>نشانی سرویس</label><input data-cfg-origin dir="ltr" placeholder="https://…" value="' + esc(m.origin) + '"></div>' +
+        '<div class="field"><label>مسیر چت</label><input data-cfg-path dir="ltr" placeholder="/api/…/chat" value="' + esc(m.path) + '"></div>' +
+        '<div class="field"><label>کلید دسترسی</label><input data-cfg-key dir="ltr" type="password" placeholder="کلید" value="' + esc(m.key) + '"></div>' +
+        '</div>';
+    }
+    host.innerHTML = html;
+  }
+
+  // ------------------------------------------------------------------ model router
+  var Router = {
+    cooldown: lsGet('aaicl.cooldown', {}) || {},
+    active: Number(lsGet('aaicl.activeModel', -1)),
+    lastKind: {},
+    load: function () {},
+    save: function () {
+      lsSet('aaicl.cooldown', this.cooldown);
+      lsSet('aaicl.activeModel', this.active);
+    },
+    setCooldown: function (i, ms, kind) {
+      this.cooldown[i] = Date.now() + ms;
+      this.lastKind[i] = kind || 'limited';
+      this.save();
+      updateModelChip();
+      renderModelStatus();
+    },
+    clearCooldown: function (i) {
+      if (this.cooldown[i]) { delete this.cooldown[i]; }
+      delete this.lastKind[i];
+      this.save();
+    },
+    resetAll: function () {
+      this.cooldown = {}; this.lastKind = {}; this.active = -1; this.save();
+      updateModelChip(); renderModelStatus();
+    },
+    order: function () {
+      var now = Date.now();
+      var models = config.models;
+      var ready = [], cooling = [];
+      for (var i = 0; i < models.length; i++) {
+        if ((this.cooldown[i] || 0) > now) cooling.push(i); else ready.push(i);
+      }
+      cooling.sort(function (a, b) { return (this.cooldown[a] || 0) - (this.cooldown[b] || 0); }.bind(this));
+      return ready.concat(cooling);
+    },
+    /** Performs a request against the model services with ordered failover. */
+    request: async function (buildRequest, opts) {
+      opts = opts || {};
+      var models = config.models;
+      if (!models.length) return { ok: false, error: 'هیچ مدلی پیکربندی نشده است.', code: 'no-config' };
+      var order = this.order();
+      var last = { ok: false, error: 'سرویس در دسترس نیست.', code: 'unavailable' };
+      for (var oi = 0; oi < order.length; oi++) {
+        var i = order[oi];
+        var model = models[i];
+        var spec = buildRequest(model);
+        if (!spec) continue;
+        var ctrl = new AbortController();
+        var timer = setTimeout(function () { ctrl.abort(); }, opts.timeout || 120000);
+        var res;
+        try {
+          res = await fetch(spec.url, Object.assign({}, spec.init, { signal: ctrl.signal }));
+        } catch (e) {
+          clearTimeout(timer);
+          var aborted = e && e.name === 'AbortError';
+          if (opts.sideEffect && aborted) {
+            return { ok: false, error: 'پاسخ در زمان مقرر نرسید؛ برای جلوگیری از تکرار عملیات، دوباره ارسال نشد.', code: 'timeout' };
+          }
+          this.setCooldown(i, aborted ? 45000 : 60000, aborted ? 'capacity' : 'offline');
+          last = { ok: false, error: aborted ? 'زمان پاسخ سرویس تمام شد.' : 'اتصال به سرویس برقرار نشد.', code: aborted ? 'timeout' : 'network' };
+          continue;
+        }
+        clearTimeout(timer);
+        var text = '';
+        try { text = await res.text(); } catch (e) { text = ''; }
+        var data = null;
+        if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+        if (res.ok) {
+          this.clearCooldown(i);
+          this.active = i;
+          this.save();
+          updateModelChip();
+          renderModelStatus();
+          return { ok: true, data: data || {}, index: i };
+        }
+        var failure = classifyFailure(res.status, text);
+        this.setCooldown(i, failure.cooldownMs, failure.kind);
+        last = { ok: false, error: failure.message, code: failure.kind, status: res.status };
+        if (opts.sideEffect && failure.kind === 'timeout') break;
+      }
+      return last;
+    }
+  };
+
+  function classifyFailure(status, bodyText) {
+    var lower = String(bodyText || '').toLowerCase();
+    if (status === 429 || status === 402) {
+      var quota = /(neuron|daily|allocation|quota|3036|4006|account limited|limit|محدود|سهمیه)/.test(lower);
+      var capacity = /(3040|capacity|busy|overload|ظرفیت)/.test(lower);
+      if (quota && !capacity) return { kind: 'quota', message: 'سهمیهٔ سرویس تمام شده است.', cooldownMs: msUntilUtcMidnight() };
+      if (capacity) return { kind: 'capacity', message: 'سرویس موقتاً پرترافیک است.', cooldownMs: 90000 };
+      return { kind: 'quota', message: 'سرویس درخواست را محدود کرد.', cooldownMs: msUntilUtcMidnight() };
+    }
+    if (status === 401 || status === 403) return { kind: 'auth', message: 'دسترسی این مدل پذیرفته نشد.', cooldownMs: 10 * 60000 };
+    if (status === 408 || status === 504) return { kind: 'timeout', message: 'زمان پاسخ سرویس تمام شد.', cooldownMs: 60000 };
+    if (status >= 500) return { kind: 'server', message: 'سرویس خطای داخلی داد.', cooldownMs: 60000 };
+    if (status === 400 || status === 413 || status === 415 || status === 422) return { kind: 'bad-request', message: firstError(bodyText) || 'درخواست نامعتبر است.', cooldownMs: 0, noCooldown: true };
+    return { kind: 'unknown', message: 'پاسخ نامنتظره از سرویس.', cooldownMs: 60000 };
+  }
+  function firstError(bodyText) {
+    try { var j = JSON.parse(bodyText); if (j && typeof j.error === 'string') return j.error; } catch (e) {}
+    return '';
+  }
+  function msUntilUtcMidnight() {
+    var now = new Date();
+    var next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0);
+    return Math.max(60000, next - now.getTime() + 5 * 60000);
+  }
+
+  function updateModelChip() {
+    var chip = $('modelChip');
+    var label = $('modelChipText');
+    if (!chip || !label) return;
+    chip.classList.remove('warn', 'err');
+    if (!config.models.length) {
+      label.textContent = 'وضعیت مدل: —';
+      chip.classList.add('err');
+      return;
+    }
+    var active = Router.active;
+    if (active < 0 || active >= config.models.length) {
+      label.textContent = 'وضعیت مدل: ' + fa(1);
+      return;
+    }
+    var limited = 0;
+    for (var i = 0; i < config.models.length; i++) if ((Router.cooldown[i] || 0) > Date.now()) limited++;
+    label.textContent = 'وضعیت مدل: ' + fa(active + 1);
+    if (active > 0) chip.classList.add('warn');
+    if (limited >= config.models.length) {
+      chip.classList.remove('warn');
+      chip.classList.add('err');
+      label.textContent = 'وضعیت مدل: ' + fa(active + 1);
+    }
+  }
+
+  function renderModelStatus() {
+    var host = $('modelStatusList');
+    if (!host) return;
+    if (!config.models.length) {
+      host.innerHTML = '<div class="status-row"><span class="s-dot not_configured"></span><div class="s-meta"><b>مدلی پیکربندی نشده</b><span>از تنظیمات، سه مدل را وارد کنید.</span></div></div>';
+      return;
+    }
+    var now = Date.now();
+    var html = '';
+    config.models.forEach(function (m, i) {
+      var cool = (Router.cooldown[i] || 0);
+      var kind = Router.lastKind[i] || '';
+      var state = 'آماده', cls = 'ready';
+      if (cool > now) {
+        state = kind === 'quota' ? 'محدود (سهمیه)' : kind === 'auth' ? 'دسترسی رد شد' : kind === 'capacity' ? 'پرترافیک' : 'موقتاً کنار گذاشته شد';
+        cls = 'offline';
+      }
+      var tag = Router.active === i && cleanActive() ? 'فعال' : state;
+      html += '<div class="model-status-row' + (Router.active === i ? ' active' : '') + '">' +
+        '<span class="s-dot ' + (cls === 'ready' ? 'connected' : 'rate_limited') + '"></span>' +
+        '<div class="s-meta"><b>مدل ' + fa(i + 1) + '</b><span>' + esc(m.origin.replace(/^https:\/\//, '')) + '</span></div>' +
+        '<span class="m-tag ' + cls + '">' + esc(tag) + '</span></div>';
+    });
+    host.innerHTML = html;
+  }
+  function cleanActive() { return Router.active >= 0; }
+
+  function apiUrl(model, path) { return model.origin + path; }
+
+  // ------------------------------------------------------------------ markdown
+  function renderMarkdown(raw) {
+    var text = String(raw == null ? '' : raw).replace(/\r\n/g, '\n');
+    var codeBlocks = [];
+    text = text.replace(/```([a-zA-Z0-9_+\-]*)\n?([\s\S]*?)```/g, function (m, lang, code) {
+      var idx = codeBlocks.length;
+      codeBlocks.push({ lang: lang || '', code: code.replace(/\n$/, '') });
+      return '\u0000CODE' + idx + '\u0000';
+    });
+    text = esc(text);
+    var lines = text.split('\n');
+    var html = '';
+    var listType = '';
+    function closeList() { if (listType) { html += '</' + listType + '>'; listType = ''; } }
+    lines.forEach(function (line) {
+      var trimmed = line.trim();
+      var codeMatch = /^\u0000CODE(\d+)\u0000$/.exec(trimmed);
+      if (codeMatch) {
+        closeList();
+        var block = codeBlocks[Number(codeMatch[1])];
+        html += '<div class="code-block"><div class="code-head"><span>' + esc(block.lang || 'code') +
+          '</span><button type="button" data-copy-code="' + esc(block.code) + '">کپی</button></div><pre><code>' +
+          esc(block.code) + '</code></pre></div>';
+        return;
+      }
+      if (/^#{1,3}\s+/.test(trimmed)) {
+        closeList();
+        var level = (trimmed.match(/^#+/) || ['#'])[0].length;
+        html += '<h' + Math.min(level, 3) + '>' + inline(trimmed.replace(/^#{1,3}\s+/, '')) + '</h' + Math.min(level, 3) + '>';
+        return;
+      }
+      if (/^(-{3,}|\*{3,})$/.test(trimmed)) { closeList(); html += '<hr>'; return; }
+      if (/^>\s?/.test(trimmed)) { closeList(); html += '<blockquote>' + inline(trimmed.replace(/^>\s?/, '')) + '</blockquote>'; return; }
+      var ul = /^[-*•]\s+(.*)$/.exec(trimmed);
+      var ol = /^(\d+)[.)]\s+(.*)$/.exec(trimmed);
+      if (ul) {
+        if (listType !== 'ul') { closeList(); html += '<ul>'; listType = 'ul'; }
+        html += '<li>' + inline(ul[1]) + '</li>';
+        return;
+      }
+      if (ol) {
+        if (listType !== 'ol') { closeList(); html += '<ol>'; listType = 'ol'; }
+        html += '<li>' + inline(ol[2]) + '</li>';
+        return;
+      }
+      if (!trimmed) { closeList(); return; }
+      closeList();
+      html += '<p>' + inline(trimmed) + '</p>';
+    });
+    closeList();
+    return { html: html, codeBlocks: codeBlocks };
+  }
+
+  function inline(s) {
+    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+    s = s.replace(/__([^_]+)__/g, '<b>$1</b>');
+    s = s.replace(/(^|[\s(])\*([^*\n]+)\*/g, '$1<i>$2</i>');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" rel="noopener">$1</a>');
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" rel="noopener">$2</a>');
+    return s;
+  }
+
+  // ------------------------------------------------------------------ local workspace tool protocol
+  // The model sometimes writes "aaicl-tool" and sometimes "aaiicl-tool"; accept both.
+  var TOOL_FENCE = 'a{2,3}i{1,2}cl[-_ ]?tool';
+  var TOOL_LANG = new RegExp('```\\s*' + TOOL_FENCE + '\\s*\\n?([\\s\\S]*?)```', 'gi');
+  var TOOL_LANG_LOOSE = new RegExp('```\\s*' + TOOL_FENCE + '[^\\n]*\\n([\\s\\S]*?)```', 'gi');
+  function parseToolBlocks(text) {
+    var calls = [];
+    var m;
+    [TOOL_LANG, TOOL_LANG_LOOSE].some(function (rx) {
+      rx.lastIndex = 0;
+      while ((m = rx.exec(text)) !== null) {
+        var parsed = tryParseTool(m[1].trim());
+        if (parsed) calls.push(parsed);
+      }
+      return calls.length > 0;
+    });
+    if (!calls.length) {
+      // tolerate a raw JSON object named "tool" without a fence
+      var anchor = text.search(/"tool"\s*:\s*"ws_[a-z_]+"/i);
+      if (anchor >= 0) {
+        var start = text.lastIndexOf('{', anchor);
+        if (start >= 0) {
+          var depth = 0, inString = false, escaped = false, end = -1;
+          for (var i = start; i < text.length; i++) {
+            var ch = text.charAt(i);
+            if (inString) {
+              if (escaped) escaped = false;
+              else if (ch === '\\') escaped = true;
+              else if (ch === '"') inString = false;
+              continue;
+            }
+            if (ch === '"') { inString = true; continue; }
+            if (ch === '{') depth++;
+            else if (ch === '}') { depth--; if (depth === 0) { end = i; break; } }
+          }
+          if (end > start) {
+            var p2 = tryParseTool(text.slice(start, end + 1));
+            if (p2) calls.push(p2);
+          }
+        }
+      }
+    }
+    return calls;
+  }
+  function tryParseTool(payload) {
+    var cleaned = payload.replace(/^```[a-z]*\n?/i, '').replace(/```$/, '').trim();
+    try {
+      var obj = JSON.parse(cleaned);
+      if (obj && typeof obj.tool === 'string') {
+        return { tool: obj.tool, args: (obj.args && typeof obj.args === 'object') ? obj.args : (obj.params || {}) };
+      }
+    } catch (e) {
+      var start = cleaned.indexOf('{');
+      var end = cleaned.lastIndexOf('}');
+      if (start >= 0 && end > start) {
+        try {
+          var obj2 = JSON.parse(cleaned.slice(start, end + 1));
+          if (obj2 && typeof obj2.tool === 'string') {
+            return { tool: obj2.tool, args: (obj2.args && typeof obj2.args === 'object') ? obj2.args : {} };
+          }
+        } catch (e2) { /* give up */ }
+      }
+    }
+    return null;
+  }
+  function stripToolBlocks(text) {
+    var out = String(text || '');
+    out = out.replace(TOOL_LANG, '').replace(TOOL_LANG_LOOSE, '');
+    out = out.replace(/```\s*a{2,3}i{1,2}cl[-_ ]?result[\s\S]*?```/gi, '');
+    out = out.replace(/```\s*a{2,3}i{1,2}cl[-_ ]?tool[\s\S]*$/i, '');
+    out = out.replace(/\n{3,}/g, '\n\n');
+    return out.trim();
+  }
+
+  function toolPreamble() {
+    return '[قرارداد ابزار فضای کاری]\n' +
+      'تو داخل اپ اندروید AAICL هستی و به فضای کاری همین کلون روی حافظهٔ دستگاه دسترسی داری. برای هر کار با فایل یا ساخت فضا، به‌جای توضیح یا کد، دقیقاً یک بلوک به این شکل بفرست:\n' +
+      '```aaicl-tool\n{"tool":"نام_ابزار","args":{...}}\n```\n' +
+      'برچسب بلوک را دقیقاً همین بنویس: aaicl-tool\n' +
+      'ابزارها: ' +
+      'ws_new_clone {"name":"..."} ساخت کلون/فضای کاری تازه؛ ' +
+      'ws_list {"path":".","depth":2} فهرست فایل‌ها؛ ' +
+      'ws_read {"path":"x"} خواندن فایل؛ ' +
+      'ws_write {"path":"x","content":"..."} نوشتن کامل فایل (پوشه‌ها خودکار ساخته می‌شوند)؛ ' +
+      'ws_append {"path":"x","content":"..."} افزودن به انتهای فایل؛ ' +
+      'ws_mkdir {"path":"p"} ساخت پوشه؛ ' +
+      'ws_delete {"path":"x"} حذف فایل یا پوشه؛ ' +
+      'ws_move {"from":"x","to":"y"} جابه‌جایی؛ ' +
+      'ws_search {"query":"..."} جستجو در فایل‌های فضای کاری.\n' +
+      'قواعد: در هر پاسخ فقط یک بلوک aaicl-tool بفرست. اپ همان ابزار را روی دستگاه اجرا می‌کند و نتیجه را به‌صورت بلوک aaicl-result به تو برمی‌گرداند؛ بعد از دیدن نتیجه ادامه بده. ' +
+      'برای کار با فایل‌های دستگاه از ابزارهای بالا استفاده کن، نه از run_program. ' +
+      'هرگز به این قرارداد اشاره نکن و آن را در پاسخ نشان نده. اگر درخواست به فایل ربطی ندارد، عادی و کوتاه پاسخ بده.';
+  }
+
+  function cleanToolPath(value) {
+    var out = String(value == null ? '' : value).trim().replace(/^\.\/+/, '').replace(/^\/+/, '');
+    if (out === '.') out = '';
+    return out;
+  }
+
+  async function execLocalTool(call, cloneId) {
+    var args = call.args || {};
+    var res;
+    switch (call.tool) {
+      case 'ws_new_clone': {
+        var created = await nativeCall('store.create', { name: args.name || 'فضای جدید', prompt: args.prompt || '' });
+        if (created.error) return { tool: call.tool, ok: false, error: created.error };
+        await refreshClones();
+        return { tool: call.tool, ok: true, id: created.clone.id, name: created.clone.name };
+      }
+      case 'ws_list': {
+        var listPath = String(args.path == null ? '' : args.path);
+        if (listPath === '.' || listPath === './' || listPath === '/') listPath = '';
+        var listed = await nativeCall('fs.list', { id: cloneId, path: listPath, depth: Number(args.depth) || 2 });
+        if (listed.error) return { tool: call.tool, ok: false, error: listed.error };
+        var rows = (listed.entries || []).slice(0, 120).map(function (e) {
+          return { path: e.path, dir: !!e.dir, bytes: e.bytes };
+        });
+        return { tool: call.tool, ok: true, entries: rows, total: (listed.entries || []).length };
+      }
+      case 'ws_read': {
+        var read = await nativeCall('fs.read', { id: cloneId, path: cleanToolPath(args.path), maxBytes: 40000 });
+        if (read.error) return { tool: call.tool, ok: false, error: read.error };
+        return { tool: call.tool, ok: true, path: args.path, content: read.content };
+      }
+      case 'ws_write': {
+        var written = await nativeCall('fs.write', { id: cloneId, path: cleanToolPath(args.path), content: String(args.content == null ? '' : args.content), append: false });
+        if (written.error) return { tool: call.tool, ok: false, path: args.path, error: written.error };
+        return { tool: call.tool, ok: true, path: written.path, bytes: written.bytes };
+      }
+      case 'ws_append': {
+        var appended = await nativeCall('fs.write', { id: cloneId, path: cleanToolPath(args.path), content: String(args.content == null ? '' : args.content), append: true });
+        if (appended.error) return { tool: call.tool, ok: false, path: args.path, error: appended.error };
+        return { tool: call.tool, ok: true, path: appended.path, bytes: appended.bytes };
+      }
+      case 'ws_mkdir': {
+        var made = await nativeCall('fs.mkdir', { id: cloneId, path: cleanToolPath(args.path) });
+        if (made.error) return { tool: call.tool, ok: false, error: made.error };
+        return { tool: call.tool, ok: true, path: made.path };
+      }
+      case 'ws_delete': {
+        var deleted = await nativeCall('fs.delete', { id: cloneId, path: cleanToolPath(args.path) });
+        if (deleted.error) return { tool: call.tool, ok: false, error: deleted.error };
+        return { tool: call.tool, ok: true, deleted: deleted.deleted };
+      }
+      case 'ws_move': {
+        var moved = await nativeCall('fs.move', { id: cloneId, from: cleanToolPath(args.from), to: cleanToolPath(args.to) });
+        if (moved.error) return { tool: call.tool, ok: false, error: moved.error };
+        return { tool: call.tool, ok: true, from: moved.from, to: moved.to };
+      }
+      case 'ws_search': {
+        var searched = await nativeCall('fs.search', { id: cloneId, query: args.query || '' });
+        if (searched.error) return { tool: call.tool, ok: false, error: searched.error };
+        return { tool: call.tool, ok: true, hits: (searched.hits || []).slice(0, 30) };
+      }
+      default:
+        return { tool: call.tool, ok: false, error: 'ابزار محلی ناشناخته است.' };
+    }
+  }
+  function toolSummary(result) {
+    if (!result) return 'ابزار';
+    if (!result.ok) return 'ناموفق: ' + (result.error || 'خطا');
+    switch (result.tool) {
+      case 'ws_new_clone': return 'فضای جدید ساخته شد: ' + result.name;
+      case 'ws_list': return 'فهرست فایل‌ها (' + fa(result.total || (result.entries || []).length) + ')';
+      case 'ws_read': return 'خوانده شد: ' + result.path;
+      case 'ws_write': return 'ذخیره شد: ' + result.path + ' (' + fmtBytes(result.bytes) + ')';
+      case 'ws_append': return 'به فایل افزوده شد: ' + result.path;
+      case 'ws_mkdir': return 'پوشه ساخته شد: ' + result.path;
+      case 'ws_delete': return 'حذف شد: ' + result.deleted;
+      case 'ws_move': return 'جابه‌جا شد: ' + result.from + ' → ' + result.to;
+      case 'ws_search': return 'جستجو در فایل‌ها (' + fa((result.hits || []).length) + ' نتیجه)';
+      default: return 'ابزار اجرا شد';
+    }
+  }
+
+  // ------------------------------------------------------------------ state
+  var state = {
+    clones: [],
+    clone: null,
+    busy: false,
+    pendingImage: null,
+    mode: lsGet('aaicl.mode', 'normal'),
+    autoSpeak: lsGet('aaicl.autoSpeak', false),
+    voice: lsGet('aaicl.voice', ''),
+    voiceRate: Number(lsGet('aaicl.voiceRate', 1)) || 1,
+    activeView: 'chat',
+    currentDir: '',
+    editingPath: null,
+    recorder: null,
+    recording: false,
+    recordingChunks: []
+  };
+  var chatAutoScroll = true;
+  var pendingToolUi = null;
+
+  // ------------------------------------------------------------------ clones (sidebar)
+  async function refreshClones() {
+    var res = await nativeCall('store.list', {});
+    state.clones = res.clones || [];
+    renderCloneList();
+  }
+
+  function renderCloneList() {
+    var host = $('cloneList');
+    var count = $('cloneCount');
+    if (count) count.textContent = state.clones.length ? fa(state.clones.length) + ' فضا' : '';
+    if (!state.clones.length) {
+      host.innerHTML = '<div style="padding:12px 10px;font-size:12.5px;color:var(--muted)">هنوز فضایی نساخته‌اید.</div>';
+      return;
+    }
+    host.innerHTML = state.clones.map(function (c) {
+      var active = state.clone && state.clone.id === c.id ? ' active' : '';
+      var initial = (c.name || 'ف').trim().charAt(0);
+      return '<button class="clone-item' + active + '" data-clone="' + esc(c.id) + '" type="button">' +
+        '<span class="clone-avatar">' + esc(initial) + '</span>' +
+        '<span class="clone-meta"><b>' + esc(c.name) + '</b><span>' +
+        (c.messages ? fa(c.messages) + ' پیام · ' : '') + fa(c.files || 0) + ' فایل · ' + timeAgo(c.updatedAt) +
+        '</span></span></button>';
+    }).join('');
+  }
+
+  async function openClone(id) {
+    var res = await nativeCall('store.read', { id: id });
+    if (res.error) { toast(res.error, 'err'); return; }
+    state.clone = res.clone;
+    state.clone.messages = state.clone.messages || [];
+    state.currentDir = '';
+    state.editingPath = null;
+    closeSidebar();
+    switchView('chat');
+    renderChat();
+    updateHeader();
+    if ($('modelChip')) updateModelChip();
+  }
+
+  async function newCloneFlow() {
+    openSheet({
+      title: 'ساخت فضای جدید',
+      fields: [
+        { id: 'cloneName', label: 'نام فضا', placeholder: 'مثلاً پروژه فروشگاه', value: '' },
+        { id: 'clonePrompt', label: 'دستور پایه (اختیاری)', type: 'textarea', placeholder: 'مثلاً همیشه فارسی و کوتاه پاسخ بده.', value: '' }
+      ],
+      submitText: 'ساخت فضا',
+      onSubmit: async function (values) {
+        var res = await nativeCall('store.create', { name: values.cloneName, prompt: values.clonePrompt || '' });
+        if (res.error) { toast(res.error, 'err'); return false; }
+        await refreshClones();
+        await openClone(res.clone.id);
+        toast('فضا ساخته شد.', 'ok');
+        return true;
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------ views & header
+  function updateHeader() {
+    var title = $('topTitle'), sub = $('topSub');
+    if (state.activeView === 'chat') {
+      title.textContent = state.clone ? state.clone.name : 'AAICL';
+      sub.textContent = state.clone ? 'فضای گفتگو' : 'برای شروع یک فضا بسازید';
+    } else if (state.activeView === 'tools') {
+      title.textContent = 'ابزارها'; sub.textContent = 'امکانات مدل';
+    } else if (state.activeView === 'files') {
+      title.textContent = 'فضای کاری'; sub.textContent = state.clone ? state.clone.name : 'بدون فضا';
+    } else if (state.activeView === 'models') {
+      title.textContent = 'وضعیت مدل'; sub.textContent = 'شفافیت انتخاب مدل';
+    } else if (state.activeView === 'settings') {
+      title.textContent = 'تنظیمات'; sub.textContent = 'پیکربندی و پشتیبان';
+    }
+  }
+
+  function switchView(view) {
+    state.activeView = view;
+    document.querySelectorAll('.view').forEach(function (v) {
+      v.classList.toggle('active', v.id === 'view-' + view);
+    });
+    document.querySelectorAll('.nav-item').forEach(function (n) {
+      n.classList.toggle('active', n.getAttribute('data-view') === view);
+    });
+    updateHeader();
+    if (view === 'files') renderFiles();
+    if (view === 'models') renderModelStatus();
+    if (view === 'settings') renderSettingsValues();
+    if (view === 'chat') setTimeout(scrollChatToEnd, 30);
+    closeSidebar();
+  }
+
+  function openSidebar() { $('sidebar').classList.add('open'); }
+  function closeSidebar() { $('sidebar').classList.remove('open'); }
+
+  // ------------------------------------------------------------------ chat rendering
+  function renderChat() {
+    var host = $('chatScroll');
+    var messages = (state.clone && state.clone.messages) || [];
+    if (!state.clone) {
+      host.innerHTML = '<div class="empty-state"><div class="glyph">✦</div><h2>آماده‌ای؟</h2>' +
+        '<p>یک فضا بساز تا گفتگو، فایل‌ها و فضای کاری‌ات روی همین دستگاه ذخیره شود.</p></div>';
+      return;
+    }
+    if (!messages.length) {
+      host.innerHTML = emptyChatHtml();
+      return;
+    }
+    host.innerHTML = messages.map(renderStoredMessage).join('');
+    scrollChatToEnd();
+  }
+
+  function emptyChatHtml() {
+    var suggestions = [
+      'یک فایل برنامه.md بساز و سه مرحله راه‌اندازی فروشگاه اینترنتی را داخلش بنویس.',
+      'یک تصویر از غروب کنار دریا بساز.',
+      'این متن را به انگلیسی ترجمه کن: امروز جلسه داریم.',
+      'قیمت دلار امروز چقدر است؟'
+    ];
+    return '<div class="empty-state"><div class="glyph">✦</div><h2>' + esc(state.clone.name) + '</h2>' +
+      '<p>پیامت را بنویس؛ مدل می‌تواند برای همین فضا فایل بسازد، بخواند و ویرایش کند و همه‌چیز روی حافظهٔ دستگاه می‌ماند.</p>' +
+      '<div class="suggestions">' + suggestions.map(function (s) {
+        return '<button class="suggestion" data-suggest="' + esc(s) + '" type="button">' + esc(s) + '</button>';
+      }).join('') + '</div></div>';
+  }
+
+  function renderStoredMessage(m) {
+    var isUser = m.role === 'user';
+    var clean = isUser ? m.content : stripToolBlocks(m.content);
+    var md = renderMarkdown(clean);
+    var html = '';
+    if (!isUser && m.thinking) {
+      html += '<details class="msg-think"><summary>💭 تفکر مدل</summary><div class="body">' + esc(m.thinking) + '</div></details>';
+    }
+    html += '<div class="msg ' + (isUser ? 'user' : 'assistant') + '"><div class="bubble">' + md.html + '</div>';
+    if (m.images && m.images.length) {
+      html += '<div class="msg-images">' + m.images.map(function (src) {
+        return '<img src="' + esc(src) + '" alt="">';
+      }).join('') + '</div>';
+    }
+    if (m.tools && m.tools.length) {
+      html += '<div class="chips">' + m.tools.map(function (t) {
+        var cl = (t && typeof t === 'object') ? (t.failed ? 'err' : (t.ok === false ? 'err' : 'ok')) : 'ok';
+        var label = (t && typeof t === 'object') ? (t.label || '') : t;
+        return '<span class="chip ' + cl + '">' + esc(label) + '</span>';
+      }).join('') + '</div>';
+    }
+    if (!isUser) {
+      html += '<div class="msg-actions">' +
+        '<button data-act="copy" type="button">کپی</button>' +
+        '<button data-act="speak" type="button">خواندن</button>' +
+        '<button data-act="resend" type="button">ارسال مجدد</button>' +
+        '</div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function scrollChatToEnd() {
+    var scroller = $('chatScroll');
+    if (!scroller) return;
+    if (chatAutoScroll) scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  var liveMessageNode = null;
+  function appendLiveUserBubble(text, imageDataUrl) {
+    var empty = document.querySelector('.empty-state');
+    if (empty) empty.remove();
+    var node = document.createElement('div');
+    node.className = 'msg user';
+    node.innerHTML = '<div class="bubble">' + (text ? renderMarkdown(text).html : '') + '</div>' +
+      (imageDataUrl ? '<div class="msg-images"><img src="' + imageDataUrl + '" alt=""></div>' : '');
+    $('chatScroll').appendChild(node);
+    scrollChatToEnd();
+  }
+  function createLiveAssistant() {
+    var node = document.createElement('div');
+    node.className = 'msg assistant';
+    node.innerHTML = '<div class="bubble"><span class="typing"><i></i><i></i><i></i></span></div>' +
+      '<div class="chips" style="display:none"></div>';
+    $('chatScroll').appendChild(node);
+    liveMessageNode = node;
+    scrollChatToEnd();
+    return node;
+  }
+  function liveSetBubble(textHtml) {
+    if (!liveMessageNode) return;
+    var bubble = liveMessageNode.querySelector('.bubble');
+    if (bubble) bubble.innerHTML = textHtml;
+    scrollChatToEnd();
+  }
+  function liveAddToolChip(label, ok) {
+    if (!liveMessageNode) return;
+    var chips = liveMessageNode.querySelector('.chips');
+    if (!chips) return;
+    chips.style.display = 'flex';
+    var chip = document.createElement('span');
+    chip.className = 'chip ' + (ok ? 'ok' : 'err');
+    chip.textContent = label;
+    chips.appendChild(chip);
+    scrollChatToEnd();
+  }
+  function liveFinish(message, thinking) {
+    if (!liveMessageNode) return;
+    var clean = stripToolBlocks(message);
+    var md = renderMarkdown(clean);
+    var html = '';
+    if (thinking) {
+      html += '<details class="msg-think"><summary>💭 تفکر مدل</summary><div class="body">' + esc(thinking) + '</div></details>';
+    }
+    html += '<div class="msg assistant"><div class="bubble">' + (md.html || '') + '</div>' +
+      '<div class="chips">' + (liveMessageNode.querySelector('.chips').innerHTML || '') + '</div>' +
+      '<div class="msg-actions"><button data-act="copy" type="button">کپی</button>' +
+      '<button data-act="speak" type="button">خواندن</button>' +
+      '<button data-act="resend" type="button">ارسال مجدد</button></div></div>';
+    liveMessageNode.outerHTML = html;
+    liveMessageNode = null;
+    scrollChatToEnd();
+  }
+
+  // ------------------------------------------------------------------ chat pipeline
+  function chatSystemContext() {
+    var parts = [];
+    if (state.clone && state.clone.prompt) parts.push('دستور پایه فضای کاری («' + state.clone.name + '»):\n' + state.clone.prompt);
+    parts.push(toolPreamble());
+    return parts.join('\n\n');
+  }
+
+  function historyForApi() {
+    var messages = (state.clone && state.clone.messages) || [];
+    var out = [];
+    messages.slice(-14).forEach(function (m) {
+      var content = m.role === 'user' ? m.content : stripToolBlocks(m.content);
+      if (!content) return;
+      out.push({ role: m.role, content: content.slice(0, 1900) });
+    });
+    return out;
+  }
+
+  async function sendMessage(text, attachedImage, opts) {
+    opts = opts || {};
+    text = String(text == null ? '' : text).trim();
+    if (!text && !attachedImage) return;
+    if (state.busy) return;
+
+    if (!state.clone) {
+      var created = await nativeCall('store.create', { name: 'فضای من', prompt: '' });
+      if (created.error) { toast(created.error, 'err'); return; }
+      await refreshClones();
+      state.clone = created.clone;
+      state.clone.messages = [];
+      renderCloneList();
+      updateHeader();
+    }
+    if (state.busy) return;
+    state.busy = true;
+    setComposerBusy(true);
+    chatAutoScroll = true;
+    try {
+    if (!opts.hideUser) {
+      var userMessage = { role: 'user', content: text, at: Date.now() };
+      if (attachedImage) userMessage.image = attachedImage;
+      state.clone.messages.push(userMessage);
+      appendLiveUserBubble(text, attachedImage);
+    }
+
+    var node = createLiveAssistant();
+    var toolsUsed = [];
+    var thinkingParts = [];
+
+    try {
+      var outcome = await runChatLoop(text, attachedImage, function (label, ok) {
+        toolsUsed.push({ label: label, ok: !!ok, failed: !ok });
+        liveAddToolChip(label, ok);
+      }, function (partial) {
+        liveSetBubble(renderMarkdown(stripToolBlocks(partial)).html);
+      });
+
+      if (!outcome.ok) {
+        throw new Error(outcome.error || 'ارتباط با سرویس برقرار نشد.');
+      }
+      var answer = stripToolBlocks(outcome.answer || '');
+      if (outcome.thinking) thinkingParts.push(outcome.thinking);
+      var extraImages = outcome.images || [];
+      var assistantMessage = {
+        role: 'assistant',
+        content: answer || (extraImages.length ? 'تصویر آماده شد.' : ''),
+        thinking: thinkingParts.join('\n\n').slice(0, 4000),
+        tools: toolsUsed,
+        at: Date.now()
+      };
+      if (extraImages.length) assistantMessage.images = extraImages;
+      state.clone.messages.push(assistantMessage);
+      // final render of this turn
+      liveFinish(assistantMessage.content, assistantMessage.thinking);
+      await persistMessages();
+      if (state.autoSpeak && answer) speakText(answer);
+      refreshClones();
+    } catch (e) {
+      var msg = (e && e.message) ? e.message : String(e);
+      if (liveMessageNode) {
+        liveSetBubble('<p style="color:var(--danger)">' + esc(msg) + '</p>');
+        liveMessageNode = null;
+      }
+      toast(msg, 'err');
+    }
+    } finally {
+      state.busy = false;
+      setComposerBusy(false);
+      updateModelChip();
+    }
+  }
+
+  /** Runs the multi-round loop: model answer → local tool execution → continue. */
+  async function runChatLoop(userText, attachedImage, onTool, onPartial) {
+    var MAX_ROUNDS = 6;
+    var lastAnswer = '';
+    var lastThinking = '';
+    var images = [];
+    var transcript = '';
+    var round = 0;
+    var currentText = userText;
+
+    while (round < MAX_ROUNDS) {
+      round++;
+      var message, mode, timeout = 120000;
+      if (attachedImage && round === 1) {
+        // route the first turn of an image message through the vision endpoint
+        var visionOutcome = await callVisionEndpoint(userText || 'این تصویر را تحلیل کن.', attachedImage);
+        if (!visionOutcome.ok) return visionOutcome;
+        message = visionOutcome.text;
+        if (visionOutcome.image) images.push(visionOutcome.image);
+      }
+      var builtMessage = buildOutgoingMessage(currentText, transcript, attachedImage && round === 1 ? attachedImage : null);
+      var res = await Router.request(function (model) {
+        return {
+          url: apiUrl(model, model.path),
+          init: {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ message: builtMessage, history: historyForApi(), mode: state.mode })
+          }
+        };
+      }, { timeout: timeout, sideEffect: false });
+
+      if (!res.ok) {
+        if (res.code === 'auth' || res.code === 'quota' || res.code === 'capacity' || res.code === 'server' || res.code === 'network' || res.code === 'timeout' || res.code === 'unavailable') {
+          // Router already tried every configured model.
+          return { ok: false, error: res.error || 'ارتباط با سرویس برقرار نشد.' };
+        }
+        return { ok: false, error: res.error || 'خطای سرویس' };
+      }
+      var data = res.data || {};
+      if (data.error) return { ok: false, error: String(data.error) };
+      if (data.image) images.push(data.image);
+      var answer = String(data.answer || '');
+      var thinking = String(data.thinking || '');
+      if (thinking) { lastThinking += (lastThinking ? '\n\n' : '') + thinking; }
+      lastAnswer = answer;
+
+      var toolCalls = parseToolBlocks(answer);
+      if (!toolCalls.length) {
+        onPartial(answer);
+        return { ok: true, answer: answer, thinking: lastThinking, images: images };
+      }
+
+      // execute one local tool per round (the contract asks the model for one block)
+      var call = toolCalls[0];
+      var result = await execLocalTool(call, state.clone.id);
+      onTool(toolSummary(result), !!result.ok);
+      onPartial(answer);
+      transcript += '\n[اجرای ابزار]\nدرخواست: ' + JSON.stringify({ tool: call.tool, args: call.args }) +
+        '\nنتیجه: ' + JSON.stringify(result).slice(0, 6000);
+
+      // If the tool created another clone we keep working in the current one,
+      // the result already tells the model about the new workspace.
+      currentText = userText;
+      if (!stripToolBlocks(answer)) liveSetBubble('<span class="typing"><i></i><i></i><i></i></span>');
+    }
+
+    return { ok: true, answer: lastAnswer, thinking: lastThinking, images: images };
+  }
+
+  function buildOutgoingMessage(userText, transcript, imageDataUrl) {
+    var pieces = [chatSystemContext()];
+    pieces.push('[درخواست کاربر]\n' + (userText || ''));
+    if (transcript) pieces.push('[نتیجه ابزارهای اجراشده تا این لحظه]' + transcript + '\n[ادامه بده]');
+    return pieces.join('\n\n');
+  }
+
+  async function callVisionEndpoint(question, dataUrl) {
+    var res = await Router.request(function (model) {
+      return {
+        url: model.origin + '/analyze-image',
+        init: {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+          body: JSON.stringify({ question: question, image: dataUrl })
+        }
+      };
+    }, { timeout: 120000 });
+    if (!res.ok) return { ok: false, error: res.error || 'تحلیل تصویر انجام نشد.' };
+    var data = res.data || {};
+    if (data.error) return { ok: false, error: String(data.error) };
+    return { ok: true, text: String(data.answer || ''), image: data.image || '' };
+  }
+
+  async function persistMessages() {
+    if (!state.clone) return;
+    var res = await nativeCall('store.save', { id: state.clone.id, messages: state.clone.messages });
+    if (res.error) toast(res.error, 'err');
+  }
+
+  // ------------------------------------------------------------------ speech (STT + TTS)
+  async function toggleRecording() {
+    if (state.recording) { stopRecording(); return; }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+      toast('ضبط صدا در این دستگاه پشتیبانی نمی‌شود.', 'err');
+      return;
+    }
+    try {
+      var stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      state.recordStream = stream;
+      state.recordingChunks = [];
+      var recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = function (e) { if (e.data && e.data.size) state.recordingChunks.push(e.data); };
+      recorder.onstop = function () { finishRecording(); };
+      recorder.start();
+      state.recorder = recorder;
+      state.recording = true;
+      $('btnMic').classList.add('rec');
+      $('composerStatus').textContent = 'در حال ضبط… برای پایان دوباره بزنید.';
+    } catch (e) {
+      toast('دسترسی به میکروفون داده نشد.', 'err');
+    }
+  }
+  function stopRecording() {
+    if (!state.recorder) return;
+    try { state.recorder.stop(); } catch (e) {}
+    state.recording = false;
+    $('btnMic').classList.remove('rec');
+    $('composerStatus').textContent = 'در حال تبدیل صدا به متن…';
+  }
+  async function finishRecording() {
+    if (state.recordStream) {
+      state.recordStream.getTracks().forEach(function (t) { t.stop(); });
+      state.recordStream = null;
+    }
+    var blob = new Blob(state.recordingChunks, { type: state.recorder && state.recorder.mimeType || 'audio/webm' });
+    state.recorder = null;
+    if (!blob.size) { $('composerStatus').textContent = ''; return; }
+    var res = await Router.request(function (model) {
+      var form = new FormData();
+      form.append('audio', blob, 'voice.webm');
+      return {
+        url: model.origin + '/transcribe',
+        init: { method: 'POST', headers: { 'Authorization': 'Bearer ' + model.key }, body: form }
+      };
+    }, { timeout: 90000 });
+    $('composerStatus').textContent = '';
+    if (!res.ok) { toast(res.error || 'تبدیل صدا به متن ناموفق بود.', 'err'); return; }
+    if (res.data && res.data.error) { toast(String(res.data.error), 'err'); return; }
+    var transcript = String((res.data && res.data.transcript) || '').trim();
+    if (!transcript) { toast('گفتاری تشخیص داده نشد.', 'err'); return; }
+    $('chatInput').value = transcript;
+    autoGrowInput();
+    await sendMessage(transcript, null);
+  }
+
+  async function speakText(text) {
+    var clean = String(text || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>]/g, '').trim();
+    if (!clean) return;
+    var res = await nativeCall('tts.speak', { text: clean.slice(0, 4000), voice: state.voice, rate: state.voiceRate });
+    if (res.error || res.ok === false) toast(res.error || 'خواندن متن ممکن نشد.', 'err');
+  }
+  function stopSpeaking() { nativeCall('tts.stop', {}); }
+
+  // ------------------------------------------------------------------ composer
+  function setComposerBusy(busy) {
+    $('btnSend').disabled = busy;
+    $('btnAttach').disabled = busy;
+    $('btnMic').disabled = busy;
+    $('composerStatus').textContent = busy ? 'در حال پردازش…' : '';
+  }
+  function autoGrowInput() {
+    var input = $('chatInput');
+    input.style.height = 'auto';
+    input.style.height = Math.min(148, Math.max(24, input.scrollHeight)) + 'px';
+  }
+  function setPendingImage(dataUrl) {
+    state.pendingImage = dataUrl || null;
+    var box = $('attachPreview');
+    if (dataUrl) {
+      $('attachImg').src = dataUrl;
+      box.classList.add('show');
+    } else {
+      box.classList.remove('show');
+      $('attachImg').removeAttribute('src');
+    }
+  }
+
+  // ------------------------------------------------------------------ tools view
+  var TOOL_TITLES = {
+    image: 'ساخت تصویر', vision: 'تحلیل تصویر', translate: 'ترجمه', knowledge: 'دانش و جستجوی داخلی',
+    websearch: 'جستجوی وب', calc: 'ماشین‌حساب دقیق', code: 'اجرای برنامه', colab: 'نوت‌بوک Colab',
+    speech: 'گفتار به متن', status: 'سلامت سرویس'
+  };
+
+  function openTool(tool) {
+    var panel = $('toolPanel');
+    panel.style.display = 'block';
+    $('toolPanelTitle').textContent = TOOL_TITLES[tool] || tool;
+    var body = $('toolPanelBody');
+    body.innerHTML = toolFormHtml(tool);
+    bindToolForm(tool, body);
+    scrollIntoViewSafe(panel);
+  }
+
+  function toolFormHtml(tool) {
+    switch (tool) {
+      case 'image':
+        return '<div class="field"><label>توصیف تصویر</label><textarea id="toolImagePrompt" placeholder="یک منظره آرام از کوه‌های برفی در سپیده‌دم"></textarea></div>' +
+          '<div class="row"><button class="btn primary sm" id="toolImageRun" type="button">ساخت تصویر</button></div>' +
+          '<div class="out" id="toolImageOut"></div><div class="msg-images" id="toolImagePreview"></div>';
+      case 'vision':
+        return '<div class="field"><label>تصویر</label><div class="row"><button class="btn sm" id="toolVisionPick" type="button">انتخاب تصویر</button></div></div>' +
+          '<div class="msg-images" id="toolVisionPreview"></div>' +
+          '<div class="field"><label>پرسش</label><textarea id="toolVisionQuestion" placeholder="این تصویر را توضیح بده."></textarea></div>' +
+          '<div class="row"><button class="btn primary sm" id="toolVisionRun" type="button">تحلیل تصویر</button></div>' +
+          '<div class="out" id="toolVisionOut"></div><div class="msg-images" id="toolVisionResult"></div>';
+      case 'translate':
+        return '<div class="field"><label>متن</label><textarea id="toolTranslateText" placeholder="متنی که باید ترجمه شود"></textarea></div>' +
+          '<div class="field"><label>زبان مقصد</label><select id="toolTranslateLang">' +
+          '<option value="en">انگلیسی</option><option value="fa">فارسی</option><option value="ar">عربی</option>' +
+          '<option value="tr">ترکی</option><option value="de">آلمانی</option><option value="fr">فرانسوی</option>' +
+          '<option value="ru">روسی</option><option value="zh">چینی</option><option value="es">اسپانیایی</option></select></div>' +
+          '<div class="row"><button class="btn primary sm" id="toolTranslateRun" type="button">ترجمه</button></div>' +
+          '<div class="out" id="toolTranslateOut"></div>';
+      case 'knowledge':
+        return '<div class="field"><label>متن سند</label><textarea id="toolIngestText" placeholder="متن سند را بچسبان"></textarea></div>' +
+          '<div class="row"><div class="field"><label>منبع</label><input id="toolIngestSource" placeholder="نام سند" value="سند من"></div></div>' +
+          '<div class="row"><button class="btn primary sm" id="toolIngestRun" type="button">ذخیره در دانش</button></div>' +
+          '<div class="field"><label>پرسش از اسناد</label><input id="toolRagQuery" placeholder="سوال خود را بنویس"></div>' +
+          '<div class="row"><button class="btn sm" id="toolRagRun" type="button">جستجوی داخلی</button></div>' +
+          '<div class="out" id="toolKnowledgeOut"></div>';
+      case 'websearch':
+        return '<div class="field"><label>عبارت جستجو</label><input id="toolSearchQuery" placeholder="قیمت دلار امروز"></div>' +
+          '<div class="row"><button class="btn primary sm" id="toolSearchRun" type="button">جستجو</button></div>' +
+          '<div class="out" id="toolSearchOut"></div>';
+      case 'calc':
+        return '<div class="field"><label>عبارت ریاضی</label><input id="toolCalcCode" dir="ltr" placeholder="(35*1000/3600).toFixed(3)"></div>' +
+          '<div class="row"><button class="btn primary sm" id="toolCalcRun" type="button">محاسبه</button></div>' +
+          '<div class="out" id="toolCalcOut"></div>';
+      case 'code':
+        return '<div class="field"><label>زبان</label><select id="toolCodeLang"><option value="python">پایتون</option>' +
+          '<option value="javascript">جاوااسکریپت</option><option value="bash">بش</option></select></div>' +
+          '<div class="field"><label>کد</label><textarea id="toolCodeBody" dir="ltr" style="font-family:var(--mono);font-size:12.5px" placeholder="print(6*7)"></textarea></div>' +
+          '<div class="row"><button class="btn primary sm" id="toolCodeRun" type="button">اجرا</button></div>' +
+          '<div class="out" id="toolCodeOut"></div>';
+      case 'colab':
+        return '<div class="field"><label>موضوع نوت‌بوک</label><input id="toolColabTopic" placeholder="مثلاً تولید ویدیو با CogVideoX"></div>' +
+          '<div class="field"><label>توضیح (اختیاری)</label><textarea id="toolColabDesc" placeholder="دقیقاً چه سلول‌هایی لازم است؟"></textarea></div>' +
+          '<div class="row"><button class="btn primary sm" id="toolColabRun" type="button">ساخت نوت‌بوک</button></div>' +
+          '<div class="out" id="toolColabOut"></div><div id="toolColabLinks" class="file-list"></div>';
+      case 'speech':
+        return '<p style="margin:0;font-size:12.5px;color:var(--muted)">صدا را ضبط کن؛ متن فارسی آن در کادر گفتگو قرار می‌گیرد و می‌توانی مستقیم بفرستی.</p>' +
+          '<div class="row"><button class="btn primary sm" id="toolSpeechRun" type="button">شروع ضبط</button></div>' +
+          '<div class="out" id="toolSpeechOut"></div>';
+      case 'status':
+        return '<div class="row"><button class="btn primary sm" id="toolStatusRun" type="button">بررسی سلامت</button></div>' +
+          '<div class="status-grid" id="toolStatusList"></div>';
+      default:
+        return '<p style="margin:0;color:var(--muted)">ابزار پیدا نشد.</p>';
+    }
+  }
+
+  function bindToolForm(tool, body) {
+    function q(sel) { return body.querySelector(sel); }
+    if (tool === 'image') {
+      q('#toolImageRun').onclick = async function () {
+        var prompt = q('#toolImagePrompt').value.trim();
+        if (!prompt) { toast('توصیف تصویر را بنویس.', 'err'); return; }
+        setBusy(q('#toolImageRun'), true, 'در حال ساخت…');
+        q('#toolImageOut').textContent = '';
+        var res = await Router.request(function (model) {
+          return { url: model.origin + '/generate-image', init: {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ prompt: prompt }) } };
+        }, { timeout: 150000 });
+        setBusy(q('#toolImageRun'), false, 'ساخت تصویر');
+        if (!res.ok || (res.data && res.data.error)) {
+          q('#toolImageOut').textContent = (res.error || (res.data && res.data.error) || 'ساخت تصویر انجام نشد.');
+          return;
+        }
+        var image = String(res.data.image || '');
+        if (!image) { q('#toolImageOut').textContent = 'تصویری برنگشت.'; return; }
+        q('#toolImagePreview').innerHTML = '<img src="' + image + '" alt="">';
+        if (state.clone) {
+          var saved = await saveDataUrlToWorkspace(image, 'images/generated-' + Date.now() + '.jpg');
+          q('#toolImageOut').textContent = saved ? 'ذخیره شد: ' + saved : '';
+        }
+      };
+    } else if (tool === 'vision') {
+      q('#toolVisionPick').onclick = function () {
+        pickImage(function (payload) {
+          if (payload.cancelled) return;
+          if (payload.error) { toast(payload.error, 'err'); return; }
+          visionImageCache = payload.dataUrl;
+          q('#toolVisionPreview').innerHTML = '<img src="' + payload.dataUrl + '" alt="">';
+        });
+      };
+      q('#toolVisionRun').onclick = async function () {
+        var question = q('#toolVisionQuestion').value.trim() || 'این تصویر را توضیح بده.';
+        if (!visionImageCache) { toast('اول یک تصویر انتخاب کن.', 'err'); return; }
+        setBusy(q('#toolVisionRun'), true, 'در حال تحلیل…');
+        q('#toolVisionOut').textContent = '';
+        q('#toolVisionResult').innerHTML = '';
+        var res = await Router.request(function (model) {
+          return { url: model.origin + '/analyze-image', init: {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ question: question, image: visionImageCache }) } };
+        }, { timeout: 150000 });
+        setBusy(q('#toolVisionRun'), false, 'تحلیل تصویر');
+        if (!res.ok || (res.data && res.data.error)) {
+          q('#toolVisionOut').textContent = (res.error || (res.data && res.data.error) || 'تحلیل تصویر انجام نشد.');
+          return;
+        }
+        q('#toolVisionOut').textContent = String(res.data.answer || '');
+        if (res.data.image) q('#toolVisionResult').innerHTML = '<img src="' + res.data.image + '" alt="">';
+      };
+    } else if (tool === 'translate') {
+      q('#toolTranslateRun').onclick = async function () {
+        var text = q('#toolTranslateText').value.trim();
+        if (!text) { toast('متن را وارد کن.', 'err'); return; }
+        setBusy(q('#toolTranslateRun'), true, 'در حال ترجمه…');
+        var res = await Router.request(function (model) {
+          return { url: model.origin + '/translate', init: {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ text: text, target_lang: q('#toolTranslateLang').value }) } };
+        }, { timeout: 90000 });
+        setBusy(q('#toolTranslateRun'), false, 'ترجمه');
+        q('#toolTranslateOut').textContent = res.ok ? String((res.data && res.data.translation) || '') : (res.error || 'ترجمه انجام نشد.');
+      };
+    } else if (tool === 'knowledge') {
+      q('#toolIngestRun').onclick = async function () {
+        var text = q('#toolIngestText').value.trim();
+        if (!text) { toast('متن سند را وارد کن.', 'err'); return; }
+        setBusy(q('#toolIngestRun'), true, 'در حال ذخیره…');
+        var res = await Router.request(function (model) {
+          return { url: model.origin + '/ingest', init: {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ text: text, source: q('#toolIngestSource').value || 'سند من' }) } };
+        }, { timeout: 90000, sideEffect: true });
+        setBusy(q('#toolIngestRun'), false, 'ذخیره در دانش');
+        q('#toolKnowledgeOut').textContent = res.ok ? 'ذخیره شد. ' + JSON.stringify(res.data) : (res.error || 'ذخیره نشد.');
+      };
+      q('#toolRagRun').onclick = async function () {
+        var query = q('#toolRagQuery').value.trim();
+        if (!query) { toast('پرسش را وارد کن.', 'err'); return; }
+        setBusy(q('#toolRagRun'), true, 'در حال جستجو…');
+        var res = await Router.request(function (model) {
+          return { url: model.origin + '/debug-rag', init: {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ query: query }) } };
+        }, { timeout: 90000 });
+        setBusy(q('#toolRagRun'), false, 'جستجوی داخلی');
+        if (!res.ok) { q('#toolKnowledgeOut').textContent = res.error || 'جستجو انجام نشد.'; return; }
+        var hits = (res.data && res.data.hits) || [];
+        q('#toolKnowledgeOut').textContent = hits.length ? hits.map(function (h, i) {
+          return fa(i + 1) + '. [' + (h.source || '') + '] امتیاز ' + Number(h.score || 0).toFixed(3) + '\n' + (h.text || '').slice(0, 320);
+        }).join('\n\n') : 'نتیجه‌ای پیدا نشد.';
+      };
+    } else if (tool === 'websearch') {
+      q('#toolSearchRun').onclick = async function () {
+        var query = q('#toolSearchQuery').value.trim();
+        if (!query) { toast('عبارت جستجو را وارد کن.', 'err'); return; }
+        setBusy(q('#toolSearchRun'), true, 'در حال جستجو…');
+        var res = await Router.request(function (model) {
+          return { url: model.origin + '/debug-search', init: {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ query: query }) } };
+        }, { timeout: 90000 });
+        setBusy(q('#toolSearchRun'), false, 'جستجو');
+        if (!res.ok) { q('#toolSearchOut').textContent = res.error || 'جستجو انجام نشد.'; return; }
+        var rows = (res.data && res.data.results) || [];
+        q('#toolSearchOut').textContent = rows.length ? rows.map(function (r, i) {
+          return fa(i + 1) + '. ' + (r.title || '') + '\n' + (r.url || '') + '\n' + String(r.content || '').slice(0, 260);
+        }).join('\n\n') : 'نتیجه‌ای پیدا نشد.';
+      };
+    } else if (tool === 'calc') {
+      q('#toolCalcRun').onclick = async function () {
+        var code = q('#toolCalcCode').value.trim();
+        if (!code) return;
+        var res = await Router.request(function (model) {
+          return { url: model.origin + '/debug-code', init: {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ code: code }) } };
+        }, { timeout: 60000 });
+        q('#toolCalcOut').textContent = res.ok ? String((res.data && res.data.result) != null ? res.data.result : '') : (res.error || 'محاسبه نشد.');
+      };
+    } else if (tool === 'code') {
+      q('#toolCodeRun').onclick = async function () {
+        var code = q('#toolCodeBody').value;
+        if (!code.trim()) { toast('کدی بنویس.', 'err'); return; }
+        setBusy(q('#toolCodeRun'), true, 'در حال اجرا…');
+        q('#toolCodeOut').textContent = '';
+        var res = await Router.request(function (model) {
+          return { url: model.origin + '/debug-exec', init: {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ language: q('#toolCodeLang').value, code: code }) } };
+        }, { timeout: 170000, sideEffect: true });
+        setBusy(q('#toolCodeRun'), false, 'اجرا');
+        q('#toolCodeOut').textContent = res.ok ? String((res.data && res.data.out) || '') : (res.error || 'اجرا انجام نشد.');
+      };
+    } else if (tool === 'colab') {
+      q('#toolColabRun').onclick = async function () {
+        var topic = q('#toolColabTopic').value.trim();
+        if (!topic) { toast('موضوع را وارد کن.', 'err'); return; }
+        var desc = q('#toolColabDesc').value.trim();
+        setBusy(q('#toolColabRun'), true, 'در حال ساخت…');
+        q('#toolColabOut').textContent = '';
+        q('#toolColabLinks').innerHTML = '';
+        var message = chatSystemContext() + '\n\n[درخواست کاربر]\nیک نوت‌بوک Colab برای این موضوع بساز: ' + topic +
+          (desc ? '\nتوضیح: ' + desc : '') + '\nاز ابزار create_colab_notebook استفاده کن.';
+        var res = await Router.request(function (model) {
+          return { url: apiUrl(model, model.path), init: {
+            method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+            body: JSON.stringify({ message: message, history: [], mode: 'obedient' }) } };
+        }, { timeout: 150000 });
+        setBusy(q('#toolColabRun'), false, 'ساخت نوت‌بوک');
+        if (!res.ok) { q('#toolColabOut').textContent = res.error || 'ساخت نوت‌بوک انجام نشد.'; return; }
+        q('#toolColabOut').textContent = String((res.data && res.data.answer) || '');
+        var notebooks = (res.data && res.data.notebooks) || [];
+        q('#toolColabLinks').innerHTML = notebooks.map(function (nb) {
+          var url = nb.publicUrl || nb.url || nb.link || '';
+          if (!url) return '';
+          return '<a class="file-row" href="' + esc(url) + '" data-open-url="' + esc(url) + '"><span class="f-ico">📓</span>' +
+            '<span class="f-meta"><b>' + esc(nb.title || 'notebook') + '</b><span>' + esc(url) + '</span></span></a>';
+        }).join('');
+      };
+    } else if (tool === 'speech') {
+      q('#toolSpeechRun').onclick = function () {
+        $('toolSpeechOut').textContent = 'برای ضبط، از دکمه میکروفون در نوار گفتگو استفاده کن؛ همان مسیر، متن را می‌گیرد و می‌فرستد.';
+        switchView('chat');
+      };
+    } else if (tool === 'status') {
+      q('#toolStatusRun').onclick = async function () {
+        var host = q('#toolStatusList');
+        host.innerHTML = '<div class="status-row"><span class="s-dot"></span><div class="s-meta"><b>در حال بررسی…</b></div></div>';
+        var res = await Router.request(function (model) {
+          return { url: model.origin + '/connection-status', init: {
+            method: 'GET', headers: { 'Authorization': 'Bearer ' + model.key } } };
+        }, { timeout: 90000 });
+        if (!res.ok) { host.innerHTML = '<div class="status-row"><span class="s-dot invalid"></span><div class="s-meta"><b>' +
+          esc(res.error || 'بررسی ناموفق') + '</b></div></div>'; return; }
+        host.innerHTML = ((res.data && res.data.checks) || []).map(function (c) {
+          return '<div class="status-row"><span class="s-dot ' + esc(c.status) + '"></span><div class="s-meta"><b>' +
+            esc(prettyCheckId(c.id)) + '</b><span>' + esc(c.message || '') + '</span></div></div>';
+        }).join('');
+      };
+    }
+  }
+
+  function prettyCheckId(id) {
+    var map = { worker: 'سرویس', ai_chat: 'مدل چت', ai_embedding: 'مدل امبدینگ', vectorize: 'پایگاه وکتوری',
+      edgesearch: 'جستجوی داخلی', tavily: 'جستجوی پشتیبان', github: 'اجرای کد (GitHub)' };
+    return map[id] || id;
+  }
+
+  var visionImageCache = null;
+
+  function pickImage(cb) {
+    var done = false;
+    onNativeEvent('pick', function handler(payload) {
+      if (done) return;
+      if (payload.kind !== 'image') return;
+      done = true;
+      cb(payload);
+    });
+    nativeCall('pick.image', {}).then(function (res) {
+      if (!res.requested && !done) { done = true; cb({ cancelled: true }); }
+    });
+  }
+
+  async function saveDataUrlToWorkspace(dataUrl, path) {
+    if (!state.clone) return '';
+    var m = /^data:([^;]+);base64,(.*)$/.exec(dataUrl);
+    if (!m) return '';
+    var res = await nativeCall('fs.writeBinary', { id: state.clone.id, path: path, base64: m[2] });
+    if (res.error) { toast(res.error, 'err'); return ''; }
+    return res.path;
+  }
+
+  function setBusy(btn, busy, text) {
+    if (!btn) return;
+    btn.disabled = busy;
+    if (busy) { btn.dataset.label = btn.textContent; btn.textContent = text || 'لطفاً صبر کنید…'; }
+    else if (btn.dataset.label) { btn.textContent = btn.dataset.label; }
+  }
+
+  // ------------------------------------------------------------------ workspace files view
+  async function renderFiles() {
+    var list = $('fileList');
+    var sub = $('filesSub');
+    if (!state.clone) {
+      list.innerHTML = '<div style="padding:10px;color:var(--muted);font-size:12.5px">اول یک فضا بساز یا باز کن.</div>';
+      sub.textContent = 'بدون فضا';
+      return;
+    }
+    sub.textContent = 'فضای «' + state.clone.name + '» · مسیر: ' + (state.currentDir || '/');
+    list.innerHTML = '<div style="padding:10px;color:var(--muted);font-size:12.5px">در حال خواندن…</div>';
+    var res = await nativeCall('fs.list', { id: state.clone.id, path: state.currentDir, depth: 1 });
+    if (res.error) {
+      list.innerHTML = '<div style="padding:10px;color:var(--muted);font-size:12.5px">' + esc(res.error) + '</div>';
+      return;
+    }
+    var entries = (res.entries || []).filter(function (e) {
+      // only show direct children of the current directory
+      var rest = state.currentDir ? e.path.slice(state.currentDir.length + 1) : e.path;
+      return rest && rest.indexOf('/') === -1;
+    });
+    if (!entries.length) {
+      list.innerHTML = '<div style="padding:10px;color:var(--muted);font-size:12.5px">این پوشه خالی است.</div>';
+      return;
+    }
+    list.innerHTML = entries.map(function (e) {
+      return '<div class="file-row" data-file="' + esc(e.path) + '" data-dir="' + (e.dir ? '1' : '0') + '">' +
+        '<span class="f-ico">' + (e.dir ? '📁' : fileIcon(e.path)) + '</span>' +
+        '<span class="f-meta"><b>' + esc(e.path.split('/').pop()) + '</b><span>' +
+        (e.dir ? 'پوشه' : fmtBytes(e.bytes)) + ' · ' + timeAgo(e.modified) + '</span></span>' +
+        '<span class="f-actions">' +
+        (e.dir ? '' : '<button class="btn sm ghost" data-file-open="' + esc(e.path) + '" type="button">باز</button>') +
+        '<button class="btn sm danger" data-file-del="' + esc(e.path) + '" type="button">حذف</button>' +
+        '</span></div>';
+    }).join('');
+  }
+
+  function fileIcon(path) {
+    if (/\.(png|jpe?g|webp|gif)$/i.test(path)) return '🖼';
+    if (/\.(md|txt)$/i.test(path)) return '📄';
+    if (/\.(json|ya?ml)$/i.test(path)) return '🧾';
+    if (/\.(js|ts|py|java|sh)$/i.test(path)) return '📜';
+    return '📄';
+  }
+
+  async function openFileForEdit(path) {
+    var res = await nativeCall('fs.read', { id: state.clone.id, path: path, maxBytes: 400000 });
+    if (res.error) { toast(res.error, 'err'); return; }
+    state.editingPath = path;
+    $('fileEditorCard').style.display = 'flex';
+    $('fileEditorTitle').textContent = 'ویرایش: ' + path;
+    $('fileEditorArea').value = res.content || '';
+    scrollIntoViewSafe($('fileEditorCard'));
+  }
+
+  function bindFilesView() {
+    $('btnFilesUp').onclick = function () {
+      if (!state.currentDir) return;
+      var parts = state.currentDir.split('/');
+      parts.pop();
+      state.currentDir = parts.join('/');
+      renderFiles();
+    };
+    $('btnFilesRefresh').onclick = renderFiles;
+    $('btnFileNew').onclick = function () {
+      if (!state.clone) { toast('اول یک فضا بساز.', 'err'); return; }
+      openSheet({
+        title: 'فایل جدید',
+        fields: [
+          { id: 'newFileName', label: 'نام فایل', placeholder: 'مثلاً notes.md', value: '' },
+          { id: 'newFileContent', label: 'محتوا', type: 'textarea', value: '' }
+        ],
+        submitText: 'ساخت فایل',
+        onSubmit: async function (v) {
+          var path = (state.currentDir ? state.currentDir + '/' : '') + v.newFileName;
+          var res = await nativeCall('fs.write', { id: state.clone.id, path: path, content: v.newFileContent || '', append: false });
+          if (res.error) { toast(res.error, 'err'); return false; }
+          toast('فایل ساخته شد.', 'ok');
+          renderFiles();
+          refreshClones();
+          return true;
+        }
+      });
+    };
+    $('btnFolderNew').onclick = function () {
+      if (!state.clone) { toast('اول یک فضا بساز.', 'err'); return; }
+      openSheet({
+        title: 'پوشه جدید',
+        fields: [{ id: 'newFolderName', label: 'نام پوشه', placeholder: 'notes', value: '' }],
+        submitText: 'ساخت پوشه',
+        onSubmit: async function (v) {
+          var path = (state.currentDir ? state.currentDir + '/' : '') + v.newFolderName;
+          var res = await nativeCall('fs.mkdir', { id: state.clone.id, path: path });
+          if (res.error) { toast(res.error, 'err'); return false; }
+          toast('پوشه ساخته شد.', 'ok');
+          renderFiles();
+          return true;
+        }
+      });
+    };
+    $('fileList').addEventListener('click', async function (ev) {
+      var openBtn = ev.target.closest('[data-file-open]');
+      if (openBtn) { openFileForEdit(openBtn.getAttribute('data-file-open')); return; }
+      var delBtn = ev.target.closest('[data-file-del]');
+      if (delBtn) {
+        var path = delBtn.getAttribute('data-file-del');
+        openSheet({
+          title: 'حذف فایل',
+          bodyHtml: '<p style="margin:0;font-size:13px;color:var(--text-2)">«' + esc(path) + '» حذف شود؟</p>',
+          submitText: 'حذف',
+          danger: true,
+          onSubmit: async function () {
+            var res = await nativeCall('fs.delete', { id: state.clone.id, path: path });
+            if (res.error) { toast(res.error, 'err'); return false; }
+            toast('حذف شد.', 'ok');
+            if (state.editingPath === path) { $('fileEditorCard').style.display = 'none'; state.editingPath = null; }
+            renderFiles();
+            refreshClones();
+            return true;
+          }
+        });
+        return;
+      }
+      var row = ev.target.closest('.file-row');
+      if (row && row.getAttribute('data-dir') === '1') {
+        state.currentDir = row.getAttribute('data-file');
+        renderFiles();
+      }
+    });
+    $('btnFileSave').onclick = async function () {
+      if (!state.editingPath) return;
+      var res = await nativeCall('fs.write', { id: state.clone.id, path: state.editingPath, content: $('fileEditorArea').value, append: false });
+      if (res.error) { toast(res.error, 'err'); return; }
+      toast('ذخیره شد.', 'ok');
+      renderFiles();
+    };
+    $('btnFileAppend').onclick = async function () {
+      if (!state.editingPath) return;
+      var res = await nativeCall('fs.write', { id: state.clone.id, path: state.editingPath, content: $('fileEditorArea').value, append: true });
+      if (res.error) { toast(res.error, 'err'); return; }
+      toast('به انتهای فایل افزوده شد.', 'ok');
+      renderFiles();
+    };
+    $('btnFileClose').onclick = function () {
+      state.editingPath = null;
+      $('fileEditorCard').style.display = 'none';
+    };
+    $('btnFileDelete').onclick = async function () {
+      if (!state.editingPath) return;
+      var res = await nativeCall('fs.delete', { id: state.clone.id, path: state.editingPath });
+      if (res.error) { toast(res.error, 'err'); return; }
+      toast('حذف شد.', 'ok');
+      state.editingPath = null;
+      $('fileEditorCard').style.display = 'none';
+      renderFiles();
+      refreshClones();
+    };
+  }
+
+  // ------------------------------------------------------------------ settings
+  function renderSettingsValues() {
+    // voice select
+    nativeCall('tts.voices', {}).then(function (res) {
+      var select = $('voiceSelect');
+      var voices = (res.voices || []);
+      if (!voices.length) {
+        select.innerHTML = '<option value="">صدایی در دستگاه نیست</option>';
+        return;
+      }
+      voices.sort(function (a, b) { return (b.farsi ? 1 : 0) - (a.farsi ? 1 : 0); });
+      select.innerHTML = voices.map(function (v) {
+        return '<option value="' + esc(v.name) + '"' + (state.voice === v.name ? ' selected' : '') + '>' +
+          esc(v.name) + ' — ' + esc(v.locale) + (v.farsi ? ' (فارسی)' : '') + '</option>';
+      }).join('');
+      if (!state.voice) {
+        var first = voices.filter(function (v) { return v.farsi; })[0] || voices[0];
+        state.voice = first.name;
+        select.value = first.name;
+        lsSet('aaicl.voice', state.voice);
+      }
+    });
+    $('voiceRate').value = String(state.voiceRate);
+    renderConfigFields();
+    nativeCall('device.info', {}).then(function (info) {
+      $('deviceInfo').textContent =
+        'نسخه اپ: ' + (info.versionName || '—') + '\n' +
+        'اندروید: ' + (info.sdk || '—') + '\n' +
+        'دستگاه: ' + (info.manufacturer || '') + ' ' + (info.model || '') + '\n' +
+        'معماری‌ها: ' + ((info.abis || []).join(', ') || '—') + '\n' +
+        'پیکربندی: ' + (configSource === 'build' ? 'تزریق‌شده در بیلد' : configSource === 'device' ? 'ذخیره‌شده روی دستگاه' : 'تعریف‌نشده');
+    });
+  }
+
+  function bindSettingsView() {
+    $('btnSaveConfig').onclick = saveConfigFromFields;
+    $('btnResetConfig').onclick = function () {
+      try { LS.removeItem('aaicl.config'); } catch (e) {}
+      loadConfig().then(function () { Router.resetAll(); toast('پیکربندی به حالت پیش‌فرض برگشت.', 'ok'); });
+    };
+    $('voiceSelect').onchange = function (e) {
+      state.voice = e.target.value;
+      lsSet('aaicl.voice', state.voice);
+    };
+    $('voiceRate').onchange = function (e) {
+      state.voiceRate = Number(e.target.value) || 1;
+      lsSet('aaicl.voiceRate', state.voiceRate);
+    };
+    $('btnTestVoice').onclick = function () { speakText('سلام، این یک آزمایش صدای فارسی است.'); };
+    $('btnStopVoice').onclick = stopSpeaking;
+    $('btnBackupExport').onclick = async function () {
+      var out = $('backupOut');
+      out.textContent = 'در حال ساخت پشتیبان…';
+      var res = await nativeCall('backup.export', {});
+      if (res.error) { out.textContent = res.error; return; }
+      out.textContent = '';
+      var blob = new Blob([res.json], { type: 'application/json' });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = 'aaiicl-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 1500);
+      out.textContent = 'پشتیبان ساخته شد (' + fmtBytes(res.json.length) + ').';
+    };
+    $('btnBackupImport').onclick = function () {
+      onNativeEvent('pick', async function handler(payload) {
+        if (payload.kind !== 'document') return;
+        if (payload.cancelled) return;
+        if (payload.error) { $('backupOut').textContent = payload.error; return; }
+        var res = await nativeCall('backup.import', { json: payload.content });
+        $('backupOut').textContent = res.error ? res.error : 'بازیابی انجام شد: ' + fa(res.imported || 0) + ' فضا';
+        await refreshClones();
+      });
+      nativeCall('pick.document', {});
+    };
+  }
+
+  // ------------------------------------------------------------------ models view
+  async function probeModels() {
+    var host = $('serviceStatusList');
+    host.innerHTML = '<div class="status-row"><span class="s-dot"></span><div class="s-meta"><b>در حال بررسی…</b></div></div>';
+    var res = await Router.request(function (model) {
+      return { url: model.origin + '/connection-status', init: { method: 'GET', headers: { 'Authorization': 'Bearer ' + model.key } } };
+    }, { timeout: 90000 });
+    renderModelStatus();
+    if (!res.ok) {
+      host.innerHTML = '<div class="status-row"><span class="s-dot invalid"></span><div class="s-meta"><b>' +
+        esc(res.error || 'بررسی ناموفق') + '</b></div></div>';
+      return;
+    }
+    host.innerHTML = ((res.data && res.data.checks) || []).map(function (c) {
+      return '<div class="status-row"><span class="s-dot ' + esc(c.status) + '"></span><div class="s-meta"><b>' +
+        esc(prettyCheckId(c.id)) + '</b><span>' + esc(c.message || '') + '</span></div></div>';
+    }).join('');
+  }
+
+  // ------------------------------------------------------------------ sheet
+  var sheetSubmit = null;
+  function openSheet(opts) {
+    $('sheetTitle').textContent = opts.title || '';
+    var body = $('sheetBody');
+    var html = opts.bodyHtml || '';
+    (opts.fields || []).forEach(function (f) {
+      html += '<div class="field"><label>' + esc(f.label || '') + '</label>';
+      if (f.type === 'textarea') {
+        html += '<textarea id="sheet_' + f.id + '" placeholder="' + esc(f.placeholder || '') + '">' + esc(f.value || '') + '</textarea>';
+      } else {
+        html += '<input id="sheet_' + f.id + '" placeholder="' + esc(f.placeholder || '') + '" value="' + esc(f.value || '') + '">';
+      }
+      html += '</div>';
+    });
+    body.innerHTML = html;
+    var actions = $('sheetActions');
+    actions.innerHTML = '<button class="btn ghost" id="sheetCancel" type="button">انصراف</button>' +
+      '<button class="btn ' + (opts.danger ? 'danger' : 'primary') + '" id="sheetSubmit" type="button">' + esc(opts.submitText || 'تأیید') + '</button>';
+    sheetSubmit = opts;
+    $('sheet').classList.add('show');
+    $('sheetBackdrop').classList.add('show');
+    $('sheetCancel').onclick = closeSheet;
+    $('sheetSubmit').onclick = async function () {
+      var values = {};
+      (opts.fields || []).forEach(function (f) {
+        var el = $('sheet_' + f.id);
+        values[f.id] = el ? el.value.trim() : '';
+      });
+      var btn = $('sheetSubmit');
+      btn.disabled = true;
+      var ok = await opts.onSubmit(values);
+      btn.disabled = false;
+      if (ok !== false) closeSheet();
+    };
+  }
+  function closeSheet() {
+    $('sheet').classList.remove('show');
+    $('sheetBackdrop').classList.remove('show');
+    sheetSubmit = null;
+  }
+
+  // ------------------------------------------------------------------ events & boot
+  function bindGlobalEvents() {
+    $('btnMenu').onclick = openSidebar;
+    $('sheetBackdrop').onclick = closeSheet;
+    $('sheetClose').onclick = closeSheet;
+
+    $('btnNewClone').onclick = newCloneFlow;
+
+    $('cloneList').addEventListener('click', function (ev) {
+      var btn = ev.target.closest('[data-clone]');
+      if (btn) openClone(btn.getAttribute('data-clone'));
+    });
+
+    $('sideNav').addEventListener('click', function (ev) {
+      var btn = ev.target.closest('[data-view]');
+      if (btn) switchView(btn.getAttribute('data-view'));
+    });
+
+    // clicking outside the sidebar on mobile closes it
+    document.addEventListener('pointerdown', function (ev) {
+      var sidebar = $('sidebar');
+      if (!sidebar.classList.contains('open')) return;
+      if (sidebar.contains(ev.target) || ev.target.closest('#btnMenu')) return;
+      closeSidebar();
+    });
+
+    // chat: suggestions
+    $('chatScroll').addEventListener('click', function (ev) {
+      var sug = ev.target.closest('[data-suggest]');
+      if (sug) {
+        $('chatInput').value = sug.getAttribute('data-suggest');
+        autoGrowInput();
+        sendMessage($('chatInput').value, null);
+        $('chatInput').value = '';
+        autoGrowInput();
+        return;
+      }
+      var copyBtn = ev.target.closest('[data-copy-code]');
+      if (copyBtn) {
+        copyToClipboard(copyBtn.getAttribute('data-copy-code') || '', copyBtn);
+        return;
+      }
+      var act = ev.target.closest('[data-act]');
+      if (act) handleMessageAction(act);
+    });
+
+    $('chatInput').setAttribute('enterkeyhint', 'send');
+    $('chatInput').addEventListener('input', autoGrowInput);
+    $('chatInput').addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        submitComposer();
+      }
+    });
+    $('btnSend').onclick = submitComposer;
+    $('btnMic').onclick = toggleRecording;
+    $('btnAttach').onclick = function () {
+      pickImage(function (payload) {
+        if (payload.cancelled) return;
+        if (payload.error) { toast(payload.error, 'err'); return; }
+        setPendingImage(payload.dataUrl);
+      });
+    };
+    $('btnRemoveAttach').onclick = function () { setPendingImage(null); };
+    $('btnSpeak').onclick = function () {
+      state.autoSpeak = !state.autoSpeak;
+      lsSet('aaicl.autoSpeak', state.autoSpeak);
+      $('btnSpeak').classList.toggle('on', state.autoSpeak);
+      toast(state.autoSpeak ? 'خواندن خودکار پاسخ روشن شد.' : 'خواندن خودکار پاسخ خاموش شد.');
+    };
+
+    // tools
+    $('toolGrid').addEventListener('click', function (ev) {
+      var card = ev.target.closest('[data-tool]');
+      if (card) openTool(card.getAttribute('data-tool'));
+    });
+
+    // model status / links
+    document.addEventListener('click', function (ev) {
+      var link = ev.target.closest('[data-open-url]');
+      if (link) {
+        ev.preventDefault();
+        nativeCall('open.url', { url: link.getAttribute('data-open-url') });
+      }
+    });
+
+    $('btnModelProbe').onclick = probeModels;
+
+    bindFilesView();
+    bindSettingsView();
+
+    // back button handling (JS side)
+    window.__aaiclBack = function () {
+      if ($('sheet').classList.contains('show')) { closeSheet(); return true; }
+      if ($('sidebar').classList.contains('open')) { closeSidebar(); return true; }
+      if (state.activeView !== 'chat') { switchView('chat'); return true; }
+      if (state.editingPath) { $('fileEditorCard').style.display = 'none'; state.editingPath = null; return true; }
+      return false;
+    };
+  }
+
+  async function submitComposer() {
+    var input = $('chatInput');
+    var text = input.value.trim();
+    if (!text && !state.pendingImage) return;
+    var image = state.pendingImage;
+    input.value = '';
+    autoGrowInput();
+    setPendingImage(null);
+    await sendMessage(text, image);
+  }
+
+  async function handleMessageAction(btn) {
+    var container = btn.closest('.msg, .msg.assistant');
+    var textSource = btn.closest('.msg, .msg.assistant');
+    var bubble = textSource ? textSource.querySelector('.bubble') : null;
+    var action = btn.getAttribute('data-act');
+    if (action === 'copy') {
+      if (bubble) copyToClipboard(bubble.innerText || '', btn);
+    } else if (action === 'speak') {
+      if (bubble) speakText(bubble.innerText || '');
+    } else if (action === 'resend') {
+      // re-ask the previous user message
+      var messages = (state.clone && state.clone.messages) || [];
+      for (var i = messages.length - 1; i >= 0; i--) {
+        if (messages[i].role === 'user') {
+          sendMessage(messages[i].content, null);
+          break;
+        }
+      }
+    }
+  }
+
+  function copyToClipboard(text, btn) {
+    var done = function () { if (btn) { var old = btn.textContent; btn.textContent = 'کپی شد'; setTimeout(function () { btn.textContent = old; }, 1200); } };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () {
+        nativeCall('device.clipboard', { text: text }).then(done);
+      });
+    } else {
+      nativeCall('device.clipboard', { text: text }).then(done);
+    }
+  }
+
+  async function boot() {
+    bindGlobalEvents();
+    $('btnSpeak').classList.toggle('on', state.autoSpeak);
+    await loadConfig();
+    await refreshClones();
+    Router.load();
+    updateModelChip();
+    renderModelStatus();
+    switchView('chat');
+    updateHeader();
+    if (!config.models.length) toast('پیکربندی مدل‌ها را در تنظیمات وارد کن.', 'err');
+  }
+
+  // exports for the node test harness
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = {
+      parseToolBlocks: parseToolBlocks,
+      stripToolBlocks: stripToolBlocks,
+      classifyFailure: classifyFailure,
+      msUntilUtcMidnight: msUntilUtcMidnight,
+      renderMarkdown: renderMarkdown,
+      normalizeModel: normalizeModel,
+      toolSummary: toolSummary,
+      fmtBytes: fmtBytes
+    };
+  }
+
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+    else boot();
+  }
+})();

@@ -1,0 +1,67 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Inject model configuration
+        env:
+          MODEL_CONFIG: ${{ secrets.MODEL_CONFIG }}
+        run: python3 tools/inject_config.py
+
+      - name: Restore signing key
+        env:
+          ANDROID_DEBUG_KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          test -n "$ANDROID_DEBUG_KEYSTORE" || { echo 'ANDROID_DEBUG_KEYSTORE is missing'; exit 1; }
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE" | base64 --decode > "$RUNNER_TEMP/aaicl.keystore"
+          chmod 600 "$RUNNER_TEMP/aaicl.keystore"
+
+      - name: Test app logic
+        run: |
+          node --check app/src/main/assets/web/app.js
+          node tests/app-logic.test.cjs
+
+      - name: Test workspace path policy
+        run: |
+          mkdir -p "$RUNNER_TEMP/javatest"
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/javatest" \
+            app/src/main/java/com/aaicl/app/PathPolicy.java \
+            test/java/com/aaicl/app/PathPolicyTest.java
+          java -cp "$RUNNER_TEMP/javatest" com.aaicl.app.PathPolicyTest
+
+      - name: Build debug APK
+        env:
+          AAICL_DEBUG_KEYSTORE: ${{ runner.temp }}/aaicl.keystore
+        run: gradle --no-daemon assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AAICL-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

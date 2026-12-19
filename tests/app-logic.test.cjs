@@ -1,0 +1,155 @@
+// Node harness for the app's pure logic. Run: node tests/app-logic.test.cjs
+// The web UI script is loaded with a tiny browser stub so its exported helpers
+// can be tested without a WebView.
+
+const assert = require('assert');
+const path = require('path');
+
+const store = {};
+global.window = {
+  localStorage: {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; }
+  },
+  speechSynthesis: null
+};
+
+const app = require(path.join(__dirname, '..', 'app', 'src', 'main', 'assets', 'web', 'app.js'));
+
+let passed = 0;
+function test(name, fn) {
+  try { fn(); passed++; console.log('  ok  ' + name); }
+  catch (e) { console.error('FAIL  ' + name + '\n      ' + e.message); process.exitCode = 1; }
+}
+
+// ---------------------------------------------------------------- tool protocol
+test('parses a fenced local tool block', () => {
+  const text = 'باشه انجام می‌دهم.\n```aaicl-tool\n{"tool":"ws_write","args":{"path":"plan.md","content":"سلام"}}\n```';
+  const calls = app.parseToolBlocks(text);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].tool, 'ws_write');
+  assert.strictEqual(calls[0].args.path, 'plan.md');
+  assert.strictEqual(calls[0].args.content, 'سلام');
+});
+
+test('parses a real model answer captured from the live service', () => {
+  const answer = '```aaicl-tool\n{"tool":"ws_list","args":{"dir":"."}}\n```';
+  const calls = app.parseToolBlocks(answer);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].tool, 'ws_list');
+});
+
+test('parses a nested JSON body with backticks inside content', () => {
+  const text = '```aaiicl-tool\n```aaicl-tool\n{"tool":"ws_write","args":{"path":"a.js","content":"const x = `hi`;\\nconsole.log(x)"}}\n```';
+  const calls = app.parseToolBlocks(text);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].tool, 'ws_write');
+  assert.ok(calls[0].args.content.indexOf('`hi`') >= 0);
+});
+
+test('tolerates a bare JSON object without a fence', () => {
+  const text = 'حتماً. {"tool":"ws_mkdir","args":{"path":"notes"}}';
+  const calls = app.parseToolBlocks(text);
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].tool, 'ws_mkdir');
+});
+
+test('ignores non-tool JSON and malformed blocks', () => {
+  assert.strictEqual(app.parseToolBlocks('```json\n{"a":1}\n```').length, 0);
+  assert.strictEqual(app.parseToolBlocks('```aaicl-tool\n{not json\n```').length, 0);
+  assert.strictEqual(app.parseToolBlocks('').length, 0);
+});
+
+test('stripToolBlocks removes tool and result blocks from the answer', () => {
+  const text = 'متن اول\n```aaicl-tool\n{"tool":"ws_list","args":{}}\n```\nمتن دوم\n```aaicl-result\n{"ok":true}\n```\n';
+  const clean = app.stripToolBlocks(text);
+  assert.ok(clean.indexOf('aaicl-tool') < 0);
+  assert.ok(clean.indexOf('aaicl-result') < 0);
+  assert.ok(clean.indexOf('متن اول') >= 0);
+  assert.ok(clean.indexOf('متن دوم') >= 0);
+});
+
+// ---------------------------------------------------------------- failure classification
+test('429 with daily allocation text is a quota failure until UTC midnight', () => {
+  const f = app.classifyFailure(429, '{"errors":[{"code":3036,"message":"you have used up your daily free allocation of 10,000 neurons"}]}');
+  assert.strictEqual(f.kind, 'quota');
+  assert.ok(f.cooldownMs > 5 * 60 * 1000, 'cooldown must be longer than five minutes');
+});
+
+test('429 with 3040 capacity text is a short capacity cooldown', () => {
+  const f = app.classifyFailure(429, '{"errors":[{"code":3040,"message":"Capacity temporarily exceeded, please try again."}]}');
+  assert.strictEqual(f.kind, 'capacity');
+  assert.ok(f.cooldownMs <= 5 * 60 * 1000);
+});
+
+test('500/502/503 are server failures with a one minute cooldown', () => {
+  assert.strictEqual(app.classifyFailure(500, '').kind, 'server');
+  assert.strictEqual(app.classifyFailure(502, 'bad gateway').cooldownMs, 60000);
+  assert.strictEqual(app.classifyFailure(503, '').kind, 'server');
+});
+
+test('401/403 are auth failures', () => {
+  assert.strictEqual(app.classifyFailure(401, '{"error":"کلید API معتبر نیست."}').kind, 'auth');
+  assert.strictEqual(app.classifyFailure(403, '').kind, 'auth');
+});
+
+test('400 carries the upstream message and no cooldown', () => {
+  const f = app.classifyFailure(400, '{"error":"message خالیه"}');
+  assert.strictEqual(f.kind, 'bad-request');
+  assert.strictEqual(f.cooldownMs, 0);
+  assert.strictEqual(f.message, 'message خالیه');
+});
+
+// ---------------------------------------------------------------- model config normalisation
+test('rejects insecure or incomplete model entries', () => {
+  assert.strictEqual(app.normalizeModel({ origin: 'http://x.test', path: '/chat', key: 'k' }, 0), null);
+  assert.strictEqual(app.normalizeModel({ origin: 'https://x.test', path: '', key: 'k' }, 0), null);
+  assert.strictEqual(app.normalizeModel({ origin: 'https://x.test', path: '/chat', key: '' }, 0), null);
+  assert.strictEqual(app.normalizeModel(null, 0), null);
+});
+
+test('normalises a valid model entry and adds a leading slash', () => {
+  const m = app.normalizeModel({ origin: 'https://svc.example/', path: 'api/chat', key: 'secret' }, 2);
+  assert.ok(m);
+  assert.strictEqual(m.origin, 'https://svc.example');
+  assert.strictEqual(m.path, '/api/chat');
+  assert.strictEqual(m.label, '3');
+});
+
+// ---------------------------------------------------------------- markdown safety
+test('markdown renderer escapes html from the model', () => {
+  const out = app.renderMarkdown('<img src=x onerror=alert(1)> **bold**');
+  assert.ok(out.html.indexOf('<img') < 0, 'raw html must be escaped');
+  assert.ok(out.html.indexOf('&lt;img') >= 0);
+  assert.ok(out.html.indexOf('<b>bold</b>') >= 0);
+});
+
+test('markdown renderer extracts fenced code blocks safely', () => {
+  const out = app.renderMarkdown('متن\n```python\nprint("<hi>")\n```\nپایان');
+  assert.strictEqual(out.codeBlocks.length, 1);
+  assert.strictEqual(out.codeBlocks[0].lang, 'python');
+  assert.strictEqual(out.codeBlocks[0].code, 'print("<hi>")');
+  assert.ok(out.html.indexOf('print(&quot;&lt;hi&gt;&quot;)') >= 0);
+  assert.ok(out.html.indexOf('&lt;hi&gt;') >= 0);
+});
+
+test('markdown renderer handles headings, lists and links', () => {
+  const out = app.renderMarkdown('# عنوان\n- یک\n- دو\n\n[لینک](https://example.com)');
+  assert.ok(out.html.indexOf('<h1>عنوان</h1>') >= 0);
+  assert.ok(out.html.indexOf('<ul><li>یک</li><li>دو</li></ul>') >= 0);
+  assert.ok(out.html.indexOf('href="https://example.com"') >= 0);
+});
+
+// ---------------------------------------------------------------- misc helpers
+test('fmtBytes produces Persian digits', () => {
+  assert.strictEqual(app.fmtBytes(900), '۹۰۰ ب');
+  assert.ok(app.fmtBytes(2048).indexOf('ک‌ب') >= 0);
+});
+
+test('toolSummary reports success and failure states', () => {
+  assert.ok(app.toolSummary({ tool: 'ws_write', ok: true, path: 'a.md', bytes: 120 }).indexOf('a.md') >= 0);
+  assert.ok(app.toolSummary({ tool: 'ws_read', ok: false, error: 'فایل پیدا نشد.' }).indexOf('ناموفق') >= 0);
+});
+
+console.log('\n' + passed + ' checks passed');
