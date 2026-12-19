@@ -24,6 +24,14 @@ jobs:
           test -n "$MODEL_CONFIG" || { echo 'MODEL_CONFIG is missing'; exit 1; }
           mkdir -p app/src/main/assets
           printf '%s' "$MODEL_CONFIG" | base64 --decode > app/src/main/assets/config.json
+      - name: Restore stable debug signing key
+        env:
+          ANDROID_DEBUG_KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          test -n "$ANDROID_DEBUG_KEYSTORE" || { echo 'ANDROID_DEBUG_KEYSTORE is missing'; exit 1; }
+          mkdir -p "$HOME/.android"
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE" | base64 --decode > "$HOME/.android/debug.keystore"
+          chmod 600 "$HOME/.android/debug.keystore"
       - name: Test workspace file isolation
         run: |
           mkdir -p "$RUNNER_TEMP/workspace-test"

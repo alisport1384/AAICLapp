@@ -52,7 +52,17 @@ public class MainActivity extends Activity {
     private boolean obedientMode;
     private Uri selectedImage;
     private LinearLayout toolResult;
-    private TextView imageLabel;
+    private TextView imageLabel, modelStatus;
+    private final String[] serviceStates={"بررسی‌نشده","بررسی‌نشده","بررسی‌نشده"};
+    private void updateService(int index,String state) {
+        main.post(()->{ if(index>=0 && index<serviceStates.length){serviceStates[index]=state;refreshServiceStatus();} });
+    }
+    private void refreshServiceStatus() {
+        if(modelStatus!=null) modelStatus.setText("۱: "+serviceStates[0]+"  |  ۲: "+serviceStates[1]+"  |  ۳: "+serviceStates[2]);
+    }
+    private void addServiceStatus() {
+        modelStatus=text("",11,MUTED); refreshServiceStatus(); screen.addView(modelStatus);
+    }
 
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
@@ -67,7 +77,7 @@ public class MainActivity extends Activity {
     private Button button(String s) { Button b = new Button(this); b.setText(s); b.setTextColor(TEXT); b.setTextSize(13); b.setAllCaps(false); b.setBackground(shape(PANEL, 14)); return b; }
     private LinearLayout row() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.HORIZONTAL); l.setGravity(Gravity.CENTER_VERTICAL); return l; }
     private LinearLayout column() { LinearLayout l = new LinearLayout(this); l.setOrientation(LinearLayout.VERTICAL); return l; }
-    private void root() { screen = column(); screen.setPadding(dp(18),dp(14),dp(18),dp(12)); screen.setBackgroundColor(BG); setContentView(screen); }
+    private void root() { modelStatus=null; screen = column(); screen.setPadding(dp(18),dp(14),dp(18),dp(12)); screen.setBackgroundColor(BG); setContentView(screen); }
     private void header(String title, String subtitle) {
         TextView a=text(title,26,TEXT); a.setTypeface(null,Typeface.BOLD); screen.addView(a);
         TextView b=text(subtitle,12,MUTED); LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2); p.setMargins(0,dp(4),0,dp(16)); screen.addView(b,p);
@@ -100,7 +110,8 @@ public class MainActivity extends Activity {
     }
     private void showChat() {
         root(); LinearLayout top=row(); Button back=button("‹"); top.addView(back,new LinearLayout.LayoutParams(dp(50),dp(44))); back.setOnClickListener(v->showHome());
-        TextView title=text(clone.optString("name"),19,TEXT); title.setTypeface(null,Typeface.BOLD); top.addView(title,new LinearLayout.LayoutParams(0,-2,1)); Button memory=button("یادداشت"); top.addView(memory,new LinearLayout.LayoutParams(dp(76),dp(44))); memory.setOnClickListener(v->editMemory()); Button files=button("فایل‌ها"); top.addView(files,new LinearLayout.LayoutParams(dp(76),dp(44))); files.setOnClickListener(v->showFiles("")); Button tools=button("ابزارها"); top.addView(tools,new LinearLayout.LayoutParams(dp(76),dp(44))); tools.setOnClickListener(v->showTools()); screen.addView(top);
+        TextView title=text(clone.optString("name"),19,TEXT); title.setTypeface(null,Typeface.BOLD); top.addView(title,new LinearLayout.LayoutParams(0,-2,1)); screen.addView(top);
+        LinearLayout actions=row(); Button memory=button("یادداشت"); actions.addView(memory,new LinearLayout.LayoutParams(0,dp(44),1)); memory.setOnClickListener(v->editMemory()); Button files=button("فایل‌ها"); actions.addView(files,new LinearLayout.LayoutParams(0,dp(44),1)); files.setOnClickListener(v->showFiles("")); Button tools=button("ابزارهای مدل"); tools.setTextColor(ACCENT); actions.addView(tools,new LinearLayout.LayoutParams(0,dp(44),1)); tools.setOnClickListener(v->showTools()); screen.addView(actions); addServiceStatus();
         android.widget.CheckBox mode=new android.widget.CheckBox(this); mode.setText("حالت پیشرفته"); mode.setTextColor(MUTED); mode.setChecked(obedientMode); mode.setOnCheckedChangeListener((v,checked)->obedientMode=checked); screen.addView(mode);
         TextView status=text("گفتگو",12,MUTED); LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(-1,-2); sp.setMargins(0,dp(10),0,dp(10)); screen.addView(status,sp);
         scroll=new ScrollView(this); messages=column(); scroll.addView(messages); screen.addView(scroll,new LinearLayout.LayoutParams(-1,0,1)); renderMessages();
@@ -139,7 +150,7 @@ public class MainActivity extends Activity {
     private void showTools() {
         if (cloneId == null || busy) return;
         root(); LinearLayout top=row(); Button back=button("‹"); top.addView(back,new LinearLayout.LayoutParams(dp(50),dp(44))); back.setOnClickListener(v->showChat());
-        TextView title=text("ابزارها",20,TEXT); top.addView(title,new LinearLayout.LayoutParams(0,-2,1)); screen.addView(top);
+        TextView title=text("ابزارها",20,TEXT); top.addView(title,new LinearLayout.LayoutParams(0,-2,1)); screen.addView(top); addServiceStatus();
         String[] titles={"ترجمه", "ثبت متن در جست‌وجو", "جست‌وجوی متن ثبت‌شده", "جست‌وجوی وب", "محاسبه", "اجرای کد", "ساخت تصویر", "تحلیل تصویر", "وضعیت اتصال"};
         String[] endpoints={"translate","ingest","debug-rag","debug-search","debug-code","debug-exec","generate-image","analyze-image","connection-status"};
         Spinner choice=new Spinner(this); ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,titles); choice.setAdapter(adapter); screen.addView(choice);
@@ -263,7 +274,7 @@ public class MainActivity extends Activity {
         long now=System.currentTimeMillis();
         for(int i=0;i<config.length();i++) {
             if(prefs.getLong("cooldown_"+i,0)>now) continue;
-            JSONObject entry=config.getJSONObject(i); HttpURLConnection c=null;
+            JSONObject entry=config.getJSONObject(i); HttpURLConnection c=null; updateService(i,"در حال پاسخ");
             try {
                 URL base=new URL(entry.getString("url")); URL url=endpoint==null?base:new URL(base,"/"+endpoint); if(!"https".equals(url.getProtocol())) throw new IllegalArgumentException("HTTPS required");
                 c=(HttpURLConnection)url.openConnection(); c.setInstanceFollowRedirects(false); c.setConnectTimeout(15000); c.setReadTimeout(90000); c.setRequestMethod(get?"GET":"POST"); c.setRequestProperty("User-Agent","AAICLapp/1.0"); c.setRequestProperty("Content-Type","application/json; charset=utf-8"); c.setRequestProperty("X-API-Key",entry.getString("key")); if(!get) {c.setDoOutput(true); c.setFixedLengthStreamingMode(data.length);
@@ -272,12 +283,14 @@ public class MainActivity extends Activity {
                 if(code==429 || code==500 || code==502 || code==503 || code==504) {
                     long delay=60000; String retry=c.getHeaderField("Retry-After");
                     if(code==429 && retry!=null) try {delay=Math.max(1000,Math.min(86400000,Long.parseLong(retry.trim())*1000));} catch(NumberFormatException ignored) {}
-                    prefs.edit().putLong("cooldown_"+i,System.currentTimeMillis()+delay).apply(); last=new Exception("service unavailable"); continue;
+                    prefs.edit().putLong("cooldown_"+i,System.currentTimeMillis()+delay).apply(); updateService(i,code==429?"محدود":"پاسخ نداد"); last=new Exception("service unavailable"); continue;
                 }
-                if(code<200 || code>=300) throw new IllegalArgumentException("request rejected");
-                try(InputStream in=c.getInputStream()){return new JSONObject(read(in,8*1024*1024));}
+                if(code<200 || code>=300) {updateService(i,"خطای درخواست"); throw new IllegalArgumentException("request rejected");}
+                try(InputStream in=c.getInputStream()){JSONObject response=new JSONObject(read(in,8*1024*1024)); updateService(i,"پاسخ داد"); return response;}
             } catch(java.net.ConnectException | java.net.UnknownHostException e) {
-                prefs.edit().putLong("cooldown_"+i,System.currentTimeMillis()+60000).apply(); last=e;
+                prefs.edit().putLong("cooldown_"+i,System.currentTimeMillis()+60000).apply(); updateService(i,"پاسخ نداد"); last=e;
+            } catch(java.net.SocketTimeoutException e) { updateService(i,"زمان‌تمام شد"); throw e;
+            } catch(Exception e) { updateService(i,"خطا"); throw e;
             } finally {if(c!=null)c.disconnect();}
         }
         throw last==null?new Exception("not configured or unavailable"):last;
