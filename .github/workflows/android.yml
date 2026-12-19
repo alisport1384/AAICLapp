@@ -24,6 +24,11 @@ jobs:
           test -n "$MODEL_CONFIG" || { echo 'MODEL_CONFIG is missing'; exit 1; }
           mkdir -p app/src/main/assets
           printf '%s' "$MODEL_CONFIG" | base64 --decode > app/src/main/assets/config.json
+      - name: Test workspace file isolation
+        run: |
+          mkdir -p "$RUNNER_TEMP/workspace-test"
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/workspace-test" app/src/main/java/com/aaicl/app/WorkspaceFiles.java app/src/testSupport/java/com/aaicl/app/WorkspaceFilesTest.java
+          java -cp "$RUNNER_TEMP/workspace-test" com.aaicl.app.WorkspaceFilesTest
       - name: Build debug APK
         run: gradle --no-daemon testDebugUnitTest assembleDebug
       - uses: actions/upload-artifact@v4

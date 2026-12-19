@@ -112,14 +112,64 @@ public class MainActivity extends Activity {
         busy=true; input.setEnabled(false);
         io.execute(()->{
             try {
-                JSONObject answer=call(snapshot,message); String reply=answer.optString("answer",""); if(reply.isEmpty()) throw new Exception("empty response");
+                JSONObject answer=call(snapshot,message,current); String reply=answer.optString("answer",""); if(reply.isEmpty()) throw new Exception("empty response");
                 main.post(()->{ busy=false; if(!current.equals(cloneId)) return; try { JSONArray h=clone.getJSONArray("messages"); h.put(new JSONObject().put("role","user").put("content",message)); h.put(new JSONObject().put("role","assistant").put("content",reply)); save(); input.setText(""); input.setEnabled(true); renderMessages(); } catch(Exception e){input.setEnabled(true);toast("ذخیره پاسخ ممکن نیست.");} });
             } catch(Exception e) { main.post(()->{busy=false; if(current.equals(cloneId)){input.setEnabled(true);toast("ارتباط با سرویس برقرار نشد. دوباره تلاش کنید.");}}); }
         });
     }
-    private JSONObject call(JSONObject state,String message) throws Exception {
-        JSONArray history=state.optJSONArray("messages"); JSONObject body=new JSONObject().put("message",message).put("history",history==null?new JSONArray():history).put("mode","normal");
+    private JSONObject call(JSONObject state,String message,String owner) throws Exception {
+        JSONArray history=state.optJSONArray("messages"); JSONObject body=new JSONObject().put("message",message).put("history",history==null?new JSONArray():history).put("mode","normal").put("workspace_protocol",1);
         String memory=state.optString("memory",""); if(!memory.isEmpty()) body.put("message","اطلاعات فضای کار:\n"+memory+"\n\nدرخواست:\n"+message);
+        for (int round=0; round<12; round++) {
+            JSONObject response=transport(body); JSONArray pending=response.optJSONArray("workspace_pending");
+            if(pending==null || pending.length()==0) return response;
+            JSONArray trace=response.optJSONArray("workspace_trace");
+            if(trace==null || pending.length()>16) throw new Exception("Invalid workspace response");
+            for(int i=0;i<pending.length();i++) {
+                JSONObject action=pending.getJSONObject(i); String id=action.getString("id");
+                JSONObject result=executeWorkspace(owner,id,action.getString("name"),action.optJSONObject("arguments"));
+                trace.put(new JSONObject().put("role","tool").put("tool_call_id",id).put("content",result.toString()));
+            }
+            body.put("workspace_trace",trace);
+        }
+        throw new Exception("Workspace tool limit reached");
+    }
+    private JSONObject executeWorkspace(String owner,String callId,String name,JSONObject args) {
+        try {
+            if(args==null || callId.isEmpty() || callId.length()>200) throw new Exception("Invalid arguments");
+            if("workspace_create_clone".equals(name)) {
+                String title=args.getString("name").trim(); if(title.isEmpty() || title.length()>120) throw new Exception("Invalid name");
+                String child=UUID.nameUUIDFromBytes((owner+"/"+callId).getBytes(StandardCharsets.UTF_8)).toString();
+                synchronized(this) {
+                    File target=cloneFile(child);
+                    if(target.exists()) {
+                        JSONObject old=load(child); if(!owner.equals(old.optString("parent"))) throw new Exception("Workspace collision");
+                    } else {
+                        JSONObject item=new JSONObject().put("name",title).put("memory","").put("messages",new JSONArray()).put("parent",owner);
+                        AtomicFile af=new AtomicFile(target); FileOutputStream out=af.startWrite();
+                        try {out.write(item.toString().getBytes(StandardCharsets.UTF_8));af.finishWrite(out);} catch(Exception e) {af.failWrite(out);throw e;}
+                    }
+                }
+                new WorkspaceFiles(getFilesDir(),child);
+                return new JSONObject().put("ok",true).put("clone_id",child);
+            }
+            String target=args.optString("clone_id",owner); if(target.isEmpty()) target=owner;
+            if(!target.equals(owner)) {JSONObject child=load(target); if(!owner.equals(child.optString("parent"))) throw new Exception("Workspace access denied");}
+            WorkspaceFiles files=new WorkspaceFiles(getFilesDir(),target); String path=args.optString("path","");
+            if("workspace_list".equals(name)) return new JSONObject().put("ok",true).put("entries",new JSONArray(files.list(path)));
+            String encoding=args.optString("encoding","utf8"); if(!"utf8".equals(encoding) && !"base64".equals(encoding)) throw new Exception("Invalid encoding");
+            if("workspace_read".equals(name)) {
+                byte[] data=files.read(path); String value="base64".equals(encoding)?android.util.Base64.encodeToString(data,android.util.Base64.NO_WRAP):new String(data,StandardCharsets.UTF_8);
+                return new JSONObject().put("ok",true).put("encoding",encoding).put("content",value);
+            }
+            if("workspace_write".equals(name)) {
+                String content=args.getString("content"); byte[] data="base64".equals(encoding)?android.util.Base64.decode(content,android.util.Base64.DEFAULT):content.getBytes(StandardCharsets.UTF_8);
+                files.write(path,data); return new JSONObject().put("ok",true).put("bytes",data.length);
+            }
+            throw new Exception("Unknown workspace operation");
+        } catch(Exception e) {try{return new JSONObject().put("ok",false).put("error",e.getMessage()==null?"Workspace error":e.getMessage());}catch(Exception ignored){return new JSONObject();}}
+    }
+    private JSONObject transport(JSONObject body) throws Exception {
         byte[] data=body.toString().getBytes(StandardCharsets.UTF_8); Exception last=null;
         android.content.SharedPreferences prefs=getSharedPreferences("routing",MODE_PRIVATE);
         long now=System.currentTimeMillis();
