@@ -27,6 +27,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.Map;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -598,63 +599,37 @@ public final class NativeBridge {
         if (!url.startsWith("https://") && !url.startsWith("http://")) {
             return new JSONObject().put("error", "نشانی درخواست معتبر نیست.");
         }
-        HttpURLConnection conn = null;
         try {
-            conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setRequestMethod(verb);
-            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(false);
-            conn.setUseCaches(false);
-            conn.setRequestProperty("Accept", "application/json");
-            JSONObject headers = p.optJSONObject("headers");
-            if (headers != null) {
-                Iterator<String> keys = headers.keys();
+            Map<String, String> headers = new java.util.LinkedHashMap<>();
+            JSONObject given = p.optJSONObject("headers");
+            if (given != null) {
+                Iterator<String> keys = given.keys();
                 while (keys.hasNext()) {
                     String key = keys.next();
-                    conn.setRequestProperty(key, headers.optString(key, ""));
+                    headers.put(key, given.optString(key, ""));
                 }
             }
-            String body = p.optString("body", "");
-            byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
-            if (p.has("bodyBase64") && !p.optString("bodyBase64", "").isEmpty()) {
-                bodyBytes = Base64.decode(p.optString("bodyBase64", ""), Base64.DEFAULT);
+            byte[] body = new byte[0];
+            String bodyBase64 = p.optString("bodyBase64", "");
+            String bodyText = p.optString("body", "");
+            if (!bodyBase64.isEmpty()) {
+                body = Base64.decode(bodyBase64, Base64.DEFAULT);
+            } else if (!bodyText.isEmpty()) {
+                body = bodyText.getBytes(StandardCharsets.UTF_8);
             }
-            if (!"GET".equals(verb) && !"HEAD".equals(verb)) {
-                conn.setDoOutput(true);
-            }
-            int status = conn.getResponseCode();
-            InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            String text = "";
-            if (stream != null) {
-                try (InputStream in = stream) {
-                    text = readBody(in, HTTP_MAX_BYTES);
-                }
-            }
+            HttpTransport.Result result = HttpTransport.send(url, verb, headers, body,
+                    HTTP_CONNECT_TIMEOUT_MS, HTTP_READ_TIMEOUT_MS, HTTP_MAX_BYTES);
             JSONObject out = new JSONObject();
-            out.put("status", status);
-            out.put("ok", status >= 200 && status < 300);
-            out.put("text", text);
+            out.put("status", result.status);
+            out.put("ok", result.ok());
+            out.put("text", result.text);
             return out;
         } catch (Exception e) {
             JSONObject out = error(e);
             out.put("status", 0);
             out.put("ok", false);
             return out;
-        } finally {
-            if (conn != null) conn.disconnect();
         }
-    }
-
-    private static String readBody(InputStream in, int maxBytes) throws Exception {
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        byte[] chunk = new byte[8192];
-        int read;
-        while ((read = in.read(chunk)) > 0) {
-            if (buffer.size() + read > maxBytes) throw new IllegalStateException("پاسخ سرویس بیش از حد بزرگ است.");
-            buffer.write(chunk, 0, read);
-        }
-        return new String(buffer.toByteArray(), StandardCharsets.UTF_8);
     }
 
     // ------------------------------------------------------------------ plumbing
