@@ -763,12 +763,22 @@
   }
 
   // ------------------------------------------------------------------ state
+  var MODE_LABELS = { normal: 'نرمال', skeptic: 'مخالف', obedient: 'مطیع' };
+
+  function modeLabel(mode) {
+    return MODE_LABELS[mode] || MODE_LABELS.normal;
+  }
+
+  function normalizeMode(raw) {
+    return Object.prototype.hasOwnProperty.call(MODE_LABELS, raw) ? raw : 'normal';
+  }
+
   var state = {
     clones: [],
     clone: null,
     busy: false,
     pendingImage: null,
-    mode: lsGet('aaicl.mode', 'normal'),
+    mode: normalizeMode(lsGet('aaicl.mode', 'normal')),
     autoSpeak: lsGet('aaicl.autoSpeak', false),
     voice: lsGet('aaicl.voice', ''),
     voiceRate: Number(lsGet('aaicl.voiceRate', 1)) || 1,
@@ -877,6 +887,28 @@
   function openSidebar() { $('sidebar').classList.add('open'); }
   function closeSidebar() { $('sidebar').classList.remove('open'); }
 
+  // ------------------------------------------------------------------ response mode
+  // The service has three response modes: normal, skeptic (claim checking) and
+  // obedient (follows the instruction literally). The mode is sent with every
+  // chat message and saved on the device.
+  function setMode(mode) {
+    state.mode = normalizeMode(mode);
+    lsSet('aaicl.mode', state.mode);
+    renderModeSelector();
+    var hint = document.getElementById('composerStatus');
+    if (hint && state.mode !== 'normal' && !state.busy) hint.textContent = 'حالت پاسخ: ' + modeLabel(state.mode);
+  }
+
+  function renderModeSelector() {
+    var host = $('modeToggle');
+    if (!host) return;
+    host.querySelectorAll('[data-mode]').forEach(function (btn) {
+      var on = btn.getAttribute('data-mode') === state.mode;
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+  }
+
   // ------------------------------------------------------------------ chat rendering
   function renderChat() {
     var host = $('chatScroll');
@@ -890,7 +922,7 @@
       host.innerHTML = emptyChatHtml();
       return;
     }
-    host.innerHTML = messages.map(renderStoredMessage).join('');
+    host.innerHTML = messages.map(function (m, i) { return renderStoredMessage(m, i); }).join('');
     scrollChatToEnd();
   }
 
@@ -908,7 +940,7 @@
       }).join('') + '</div></div>';
   }
 
-  function renderStoredMessage(m) {
+  function renderStoredMessage(m, index) {
     var isUser = m.role === 'user';
     var clean = isUser ? m.content : stripToolBlocks(m.content);
     var md = renderMarkdown(clean);
@@ -917,10 +949,32 @@
       html += '<details class="msg-think"><summary>💭 تفکر مدل</summary><div class="body">' + esc(m.thinking) + '</div></details>';
     }
     html += '<div class="msg ' + (isUser ? 'user' : 'assistant') + '"><div class="bubble">' + md.html + '</div>';
+    if (!isUser && m.mode && m.mode !== 'normal') {
+      html += '<div class="chips"><span class="chip mode-chip ' + esc(m.mode) + '">' + (m.mode === 'skeptic' ? '🔍 ' : '') + 'حالت ' + esc(modeLabel(m.mode)) + '</span></div>';
+    }
+    if (!isUser && m.codes && m.codes.length) {
+      html += '<div class="msg-codes">' + m.codes.map(function (c) {
+        return '<pre>' + esc(String(c)) + '</pre>';
+      }).join('') + '</div>';
+    }
     var imgs = m.images && m.images.length ? m.images : (m.image ? [m.image] : []);
     if (imgs.length) {
       html += '<div class="msg-images">' + imgs.map(function (src) {
         return '<img src="' + esc(src) + '" alt="">';
+      }).join('') + '</div>';
+    }
+    if (!isUser && m.notebooks && m.notebooks.length) {
+      html += '<div class="chips">' + m.notebooks.map(function (nb) {
+        var url = nb.openUrl || nb.publicUrl || nb.fileUrl || nb.url || nb.link || '';
+        if (!url) return '';
+        return '<a class="chip ok btn" href="' + esc(url) + '" data-open-url="' + esc(url) + '">📓 ' + esc(nb.title || 'notebook') + '</a>';
+      }).join('') + '</div>';
+    }
+    if (!isUser && m.serverTools && m.serverTools.length) {
+      var SERVER_TOOL_NAMES = { rag_search: 'جستجوی دانش', web_search: 'جستجوی وب', translate: 'ترجمه',
+        run_code: 'محاسبه', run_program: 'اجرای برنامه', create_colab_notebook: 'نوت‌بوک Colab' };
+      html += '<div class="chips">' + m.serverTools.map(function (t) {
+        return '<span class="chip">🔧 ' + esc(SERVER_TOOL_NAMES[t] || t) + '</span>';
       }).join('') + '</div>';
     }
     if (m.tools && m.tools.length) {
@@ -935,6 +989,11 @@
         '<button data-act="copy" type="button">کپی</button>' +
         '<button data-act="speak" type="button">خواندن</button>' +
         '<button data-act="resend" type="button">ارسال مجدد</button>' +
+        '</div>';
+    } else {
+      html += '<div class="msg-actions">' +
+        '<button data-act="copy" type="button">کپی</button>' +
+        '<button data-act="edit" type="button" data-index="' + esc(String(index == null ? '' : index)) + '">ویرایش</button>' +
         '</div>';
     }
     html += '</div>';
@@ -1115,17 +1174,24 @@
         var lastTool = toolsUsed.length ? toolsUsed[toolsUsed.length - 1] : null;
         answer = lastTool ? ('انجام شد: ' + (lastTool.label || '')) : 'پاسخی دریافت نشد؛ دوباره تلاش کن.';
       }
+      var turnMode = outcome.mode || state.mode;
       var assistantMessage = {
         role: 'assistant',
         content: answer || (extraImages.length ? 'تصویر آماده شد.' : ''),
         thinking: thinkingParts.join('\n\n').slice(0, 4000),
         tools: toolsUsed,
+        mode: turnMode,
         at: Date.now()
       };
       if (extraImages.length) assistantMessage.images = extraImages;
+      if (outcome.codes && outcome.codes.length) assistantMessage.codes = outcome.codes.slice(0, 6);
+      if (outcome.serverTools && outcome.serverTools.length) assistantMessage.serverTools = outcome.serverTools;
+      if (outcome.notebooks && outcome.notebooks.length) assistantMessage.notebooks = outcome.notebooks;
       state.clone.messages.push(assistantMessage);
-      // final render of this turn
-      liveFinish(assistantMessage.content, assistantMessage.thinking);
+      // final render of this turn from the stored message, so the badge, tool chips,
+      // code snippets and notebook links always match what is saved
+      liveMessageNode = null;
+      renderChat();
       await persistMessages();
       if (state.autoSpeak && answer) speakText(answer);
       refreshClones();
@@ -1151,6 +1217,10 @@
     var lastAnswer = '';
     var lastThinking = '';
     var images = [];
+    var notebooks = [];
+    var codes = [];
+    var serverTools = [];
+    var serverMode = state.mode;
     var transcript = '';
     var round = 0;
     var currentText = userText;
@@ -1195,6 +1265,10 @@
         hasImage: !!data.image, ms: Date.now() };
       if (data.error) return { ok: false, error: String(data.error) };
       if (data.image) images.push(data.image);
+      if (data.mode) serverMode = String(data.mode);
+      if (Array.isArray(data.codes)) data.codes.forEach(function (c) { if (c) codes.push(String(c)); });
+      if (Array.isArray(data.tools)) data.tools.forEach(function (t) { if (t && serverTools.indexOf(String(t)) < 0) serverTools.push(String(t)); });
+      if (Array.isArray(data.notebooks)) data.notebooks.forEach(function (nb) { if (nb) notebooks.push(nb); });
       var answer = String(data.answer || '');
       var thinking = String(data.thinking || '');
       if (thinking) { lastThinking += (lastThinking ? '\n\n' : '') + thinking; }
@@ -1205,11 +1279,13 @@
         if (!stripToolBlocks(answer) && !answer.trim() && round < MAX_ROUNDS && !nudged) {
           // the model returned nothing usable; ask once more before giving up
           nudged = true;
-          transcript += '\n[یادآوری] پاسخی نرسید. پاسخ نهایی را به زبان کاربر و بدون بلوک ابزار بنویس.';
+          transcript += state.mode === 'obedient'
+            ? '\n[یادآوری] پاسخی نرسید. خواستهٔ کاربر را دقیقاً همان‌طور که گفته انجام بده و نتیجه را بنویس.'
+            : '\n[یادآوری] پاسخی نرسید. پاسخ نهایی را به زبان کاربر و بدون بلوک ابزار بنویس.';
           continue;
         }
         onPartial(answer);
-        return { ok: true, answer: answer, thinking: lastThinking, images: images };
+        return { ok: true, answer: answer, thinking: lastThinking, images: images, mode: serverMode, codes: codes, notebooks: notebooks, serverTools: serverTools };
       }
 
       // execute one local tool per round (the contract asks the model for one block)
@@ -1226,7 +1302,7 @@
       if (!stripToolBlocks(answer)) liveSetBubble('<span class="typing"><i></i><i></i><i></i></span>');
     }
 
-    return { ok: true, answer: lastAnswer, thinking: lastThinking, images: images };
+    return { ok: true, answer: lastAnswer, thinking: lastThinking, images: images, mode: serverMode, codes: codes, notebooks: notebooks, serverTools: serverTools };
   }
 
   function buildOutgoingMessage(userText, transcript, visionNote) {
@@ -1588,7 +1664,7 @@
         q('#toolColabOut').textContent = String((res.data && res.data.answer) || '');
         var notebooks = (res.data && res.data.notebooks) || [];
         q('#toolColabLinks').innerHTML = notebooks.map(function (nb) {
-          var url = nb.publicUrl || nb.url || nb.link || '';
+          var url = nb.openUrl || nb.publicUrl || nb.fileUrl || nb.url || nb.link || '';
           if (!url) return '';
           return '<a class="file-row" href="' + esc(url) + '" data-open-url="' + esc(url) + '"><span class="f-ico">📓</span>' +
             '<span class="f-meta"><b>' + esc(nb.title || 'notebook') + '</b><span>' + esc(url) + '</span></span></a>';
@@ -2007,6 +2083,14 @@
         submitComposer();
       }
     });
+    var modeHost = $('modeToggle');
+    if (modeHost) modeHost.addEventListener('click', function (ev) {
+      var btn = ev.target.closest('[data-mode]');
+      if (btn) setMode(btn.getAttribute('data-mode'));
+    });
+    var clearBtn = $('btnClearChat');
+    if (clearBtn) clearBtn.onclick = clearCurrentConversation;
+
     $('btnSend').onclick = submitComposer;
     $('btnMic').onclick = toggleRecording;
     $('btnAttach').onclick = function () {
@@ -2074,6 +2158,19 @@
       if (bubble) copyToClipboard(bubble.innerText || '', btn);
     } else if (action === 'speak') {
       if (bubble) speakText(bubble.innerText || '');
+    } else if (action === 'edit') {
+      var idx = Number(btn.getAttribute('data-index'));
+      var messages2 = (state.clone && state.clone.messages) || [];
+      var target = messages2[idx];
+      if (!target || target.role !== 'user') return;
+      var input = $('chatInput');
+      input.value = target.content || '';
+      autoGrowInput();
+      input.focus();
+      // remove this message and everything after it, so the edited text starts a new branch
+      messages2.splice(idx);
+      renderChat();
+      persistMessages();
     } else if (action === 'resend') {
       // re-ask the previous user message
       var messages = (state.clone && state.clone.messages) || [];
@@ -2097,8 +2194,29 @@
     }
   }
 
+  // Clears the messages of the current space only; files in the workspace stay.
+  async function clearCurrentConversation() {
+    if (!state.clone) { toast('اول یک فضا بساز.', 'err'); return; }
+    if (state.busy) return;
+    if (!state.clone.messages || !state.clone.messages.length) { toast('گفتگو خالی است.'); return; }
+    openSheet({
+      title: 'گفتگوی تازه',
+      bodyHtml: '<p style="margin:0;font-size:13px;color:var(--text-2)">پیام‌های این گفتگو پاک شود؟ فایل‌های فضای کاری دست‌نخورده می‌مانند.</p>',
+      submitText: 'پاک کن',
+      danger: true,
+      onSubmit: async function () {
+        state.clone.messages = [];
+        var saved = await nativeCall('store.save', { id: state.clone.id, messages: state.clone.messages });
+        if (saved && saved.error) { toast(saved.error, 'err'); return; }
+        renderChat();
+        toast('گفتگو پاک شد.');
+      }
+    });
+  }
+
   async function boot() {
     bindGlobalEvents();
+    renderModeSelector();
     $('btnSpeak').classList.toggle('on', state.autoSpeak);
     await loadConfig();
     await refreshClones();

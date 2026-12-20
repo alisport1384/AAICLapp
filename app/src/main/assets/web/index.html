@@ -50,6 +50,14 @@
     <section class="view active" id="view-chat">
       <div class="chat-scroll" id="chatScroll"></div>
       <div class="composer-wrap">
+        <div class="mode-row">
+          <div class="mode-toggle" id="modeToggle" role="tablist" aria-label="حالت پاسخ">
+            <button type="button" class="on" data-mode="normal" role="tab" aria-selected="true">نرمال</button>
+            <button type="button" data-mode="skeptic" role="tab" aria-selected="false">مخالف</button>
+            <button type="button" data-mode="obedient" role="tab" aria-selected="false">مطیع</button>
+          </div>
+          <button class="icon-btn sm" id="btnClearChat" type="button" aria-label="گفتگوی تازه" title="گفتگوی تازه">🗑</button>
+        </div>
         <div class="attach-preview" id="attachPreview">
           <img id="attachImg" alt="">
           <span>تصویر پیوست شد؛ همراه پیام ارسال می‌شود.</span>
