@@ -255,27 +255,62 @@
     renderModelStatus();
   }
 
+  // Two configurations can exist: the one injected at build time and a copy saved on the
+  // device from the settings screen. If a saved copy carries different keys and the first
+  // key of the build does not look valid on the service, the build configuration wins.
+  function sameKeys(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) if (a[i].key !== b[i].key || a[i].origin !== b[i].origin) return false;
+    return true;
+  }
+  async function firstKeyAccepted(models) {
+    var m = models[0];
+    if (!m) return false;
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { ctrl.abort(); }, 15000);
+    try {
+      // an empty body authenticates the key and stops before any model call
+      var res = await fetch(apiUrl(m, m.path), {
+        method: 'POST', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + m.key },
+        body: '{}'
+      });
+      return res.status !== 401 && res.status !== 403;
+    } catch (e) {
+      return true; // offline: nothing to learn about the key
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function loadConfig() {
     // a bundled page may inline the configuration (used by the desktop preview)
     if (window.__AAICL_CONFIG__ && Array.isArray(window.__AAICL_CONFIG__.models) && window.__AAICL_CONFIG__.models.length) {
       setConfig(window.__AAICL_CONFIG__, 'build');
       return;
     }
-    var saved = lsGet('aaicl.config', null);
-    if (saved && Array.isArray(saved.models) && saved.models.length) {
-      setConfig(saved, 'device');
-      return;
-    }
+    var built = null;
     try {
       var res = await fetch('config.json', { cache: 'no-store' });
       if (res.ok) {
         var data = await res.json();
-        if (data && Array.isArray(data.models) && data.models.length) {
-          setConfig(data, 'build');
-          return;
-        }
+        if (data && Array.isArray(data.models) && data.models.length) built = data;
       }
     } catch (e) { /* no bundled config */ }
+    var saved = lsGet('aaicl.config', null);
+    if (saved && Array.isArray(saved.models) && saved.models.length) {
+      if (!built) { setConfig(saved, 'device'); return; }
+      var savedModels = saved.models.map(function (m, i) { return normalizeModel(m, i); }).filter(Boolean);
+      var builtModels = built.models.map(function (m, i) { return normalizeModel(m, i); }).filter(Boolean);
+      if (sameKeys(savedModels, builtModels) || await firstKeyAccepted(builtModels)) {
+        setConfig(built, 'build');
+        LS.removeItem('aaicl.config');
+        return;
+      }
+      setConfig(saved, 'device');
+      return;
+    }
+    if (built) { setConfig(built, 'build'); return; }
     setConfig(DEFAULT_CONFIG, 'none');
   }
 
@@ -318,6 +353,7 @@
     cooldown: lsGet('aaicl.cooldown', {}) || {},
     active: Number(lsGet('aaicl.activeModel', -1)),
     lastKind: {},
+    authFault: {},
     load: function () {},
     save: function () {
       lsSet('aaicl.cooldown', this.cooldown);
@@ -333,10 +369,11 @@
     clearCooldown: function (i) {
       if (this.cooldown[i]) { delete this.cooldown[i]; }
       delete this.lastKind[i];
+      delete this.authFault[i];
       this.save();
     },
     resetAll: function () {
-      this.cooldown = {}; this.lastKind = {}; this.active = -1; this.save();
+      this.cooldown = {}; this.lastKind = {}; this.authFault = {}; this.active = -1; this.save();
       updateModelChip(); renderModelStatus();
     },
     order: function () {
@@ -390,6 +427,7 @@
           return { ok: true, data: data || {}, index: i };
         }
         var failure = classifyFailure(res.status, text);
+        if (failure.kind === 'auth') this.authFault[i] = failure.keyError ? 'key' : 'access'; else delete this.authFault[i];
         this.setCooldown(i, failure.cooldownMs, failure.kind);
         last = { ok: false, error: failure.message, code: failure.kind, status: res.status };
         if (opts.sideEffect && failure.kind === 'timeout') break;
@@ -407,7 +445,11 @@
       if (capacity) return { kind: 'capacity', message: 'سرویس موقتاً پرترافیک است.', cooldownMs: 90000 };
       return { kind: 'quota', message: 'سرویس درخواست را محدود کرد.', cooldownMs: msUntilUtcMidnight() };
     }
-    if (status === 401 || status === 403) return { kind: 'auth', message: 'دسترسی این مدل پذیرفته نشد.', cooldownMs: 10 * 60000 };
+    if (status === 401 || status === 403) {
+      var detail = firstError(bodyText);
+      var keyRejected = /(کلید|key|token|auth|اعتبار|accepted|پذیرفته)/i.test(detail) && !/(دسترسی|access|forbidden)/i.test(detail.replace(/کلید API/g, ''));
+      return { kind: 'auth', keyError: keyRejected, message: (keyRejected ? 'کلید دسترسی این مدل پذیرفته نشد.' : 'دسترسی این مدل پذیرفته نشد.'), cooldownMs: 10 * 60000 };
+    }
     if (status === 408 || status === 504) return { kind: 'timeout', message: 'زمان پاسخ سرویس تمام شد.', cooldownMs: 60000 };
     if (status >= 500) return { kind: 'server', message: 'سرویس خطای داخلی داد.', cooldownMs: 60000 };
     if (status === 400 || status === 413 || status === 415 || status === 422) return { kind: 'bad-request', message: firstError(bodyText) || 'درخواست نامعتبر است.', cooldownMs: 0, noCooldown: true };
@@ -463,9 +505,10 @@
       var kind = Router.lastKind[i] || '';
       var state = 'آماده', cls = 'ready';
       if (cool > now) {
-        state = kind === 'quota' ? 'محدود (سهمیه)' : kind === 'auth' ? 'دسترسی رد شد' : kind === 'capacity' ? 'پرترافیک' : 'موقتاً کنار گذاشته شد';
+        state = kind === 'quota' ? 'محدود (سهمیه)' : kind === 'auth' ? (Router.authFault[i] === 'key' ? 'کلید رد شد' : 'دسترسی رد شد') : kind === 'capacity' ? 'پرترافیک' : 'موقتاً کنار گذاشته شد';
         cls = 'offline';
       }
+      if (!(cool > now) && Router.authFault[i]) { state = 'کلید رد شد'; cls = 'offline'; }
       var tag = Router.active === i && cleanActive() ? 'فعال' : state;
       html += '<div class="model-status-row' + (Router.active === i ? ' active' : '') + '">' +
         '<span class="s-dot ' + (cls === 'ready' ? 'connected' : 'rate_limited') + '"></span>' +
@@ -2064,7 +2107,36 @@
     renderModelStatus();
     switchView('chat');
     updateHeader();
-    if (!config.models.length) toast('پیکربندی مدل‌ها را در تنظیمات وارد کن.', 'err');
+    if (!config.models.length) { toast('پیکربندی مدل‌ها را در تنظیمات وارد کن.', 'err'); return; }
+    await bootProbe();
+  }
+
+  // A rejected key is reported once, right after start, instead of surfacing later as a
+  // vague failure on the first message. The probe sends an empty body, so it never reaches
+  // the model and never puts a model into cooldown.
+  async function bootProbe() {
+    var keyRejected = false, unreachable = 0;
+    for (var i = 0; i < config.models.length; i++) {
+      var m = config.models[i];
+      var ctrl = new AbortController();
+      var timer = setTimeout(function () { ctrl.abort(); }, 15000);
+      try {
+        var res = await fetch(apiUrl(m, m.path), {
+          method: 'POST', signal: ctrl.signal,
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + m.key },
+          body: '{}'
+        });
+        if (res.status === 401 || res.status === 403) { Router.authFault[i] = 'key'; keyRejected = true; }
+        else { delete Router.authFault[i]; break; }
+      } catch (e) {
+        unreachable++;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (keyRejected) toast('کلید دسترسی مدل‌ها پذیرفته نشد؛ در تنظیمات اصلاح کن.', 'err');
+    updateModelChip();
+    renderModelStatus();
   }
 
   // exports for the node test harness

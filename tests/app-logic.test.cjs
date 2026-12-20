@@ -91,6 +91,10 @@ test('500/502/503 are server failures with a one minute cooldown', () => {
 
 test('401/403 are auth failures', () => {
   assert.strictEqual(app.classifyFailure(401, '{"error":"کلید API معتبر نیست."}').kind, 'auth');
+  // a rejected key is reported as such, a plain access refusal keeps its own wording
+  assert.strictEqual(app.classifyFailure(401, '{"error":"کلید API معتبر نیست."}').keyError, true);
+  assert.strictEqual(app.classifyFailure(401, '{"error":"کلید API معتبر نیست."}').message, 'کلید دسترسی این مدل پذیرفته نشد.');
+  assert.strictEqual(app.classifyFailure(403, '').keyError, false);
   assert.strictEqual(app.classifyFailure(403, '').kind, 'auth');
 });
 
