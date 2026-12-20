@@ -298,7 +298,7 @@ aaiicl-tool` (JSON)؛ ابزارها: `ws_new_clone`, `ws_list`, `ws_read`, `ws_
 ### ۱۳٫۲ ریشهٔ مشکل تصویر (تشخیص)
 - هر سه مدل با کلید اپ روی `/generate-image` زنده **۲۰۰** می‌دهند و تصویر JPEG معتبر برمی‌گردانند (۲ تا ۱۰ ثانیه). یعنی سرویس سالم است و مشکل timeout یا کلید نیست.
 - تنها دو مسیر `/generate-image` و `/analyze-image` هستند که پاسخشان **هدر `Access-Control-Allow-Origin` ندارد** (بقیهٔ مسیرها: chat، translate، ingest، debug-rag/search/code/exec، connection-status همه ACAO دارند).
-- در WebView که صفحه از `https://appassets.androidplatform.net` بارگذاری می‌شود، مرورگر پاسخ بدون ACAO را دور می‌ریزد و `fetch` خطای شبکه می‌دهد → پیام «اتصال به سرویس برقرار نشد.» — همان جملهٔ کارب��. چت سالم می‌ماند چون ACAO دارد → «چت پاسخگو هست».
+- در WebView که صفحه از `https://appassets.androidplatform.net` بارگذاری می‌شود، مرورگر پاسخ بدون ACAO را دور می‌ریزد و `fetch` خطای شبکه می‌دهد → پیام «اتصال به سرویس برقرار نشد.» — همان جملهٔ کاربر است. چت سالم می‌ماند چون ACAO دارد → «چت پاسخگو هست».
 - مخزن AAICL (Worker) فقط‌خواندنی است و تغییر نمی‌دهد؛ پس راه‌حل باید سمت اپ باشد.
 
 ### ۱۳٫۳ رفع مشکل تصویر
