@@ -182,6 +182,22 @@ test('neutralizer removes the server keyword pattern while keeping code fences i
   assert.ok(app.neutralizeImageTriggers(fenced).indexOf('```python\nprint("image create draw")\n```') >= 0);
 });
 
+test('a business-plan request is not hijacked into image generation', () => {
+  // the service turns "طرح ... بساز" into a picture; this is a document request
+  assert.strictEqual(app.wantsImageRequest('یک طرح کسب‌وکار بساز'), false);
+  assert.strictEqual(app.wantsImageRequest('یک طرح کسب‌وکار بساز و تصویر جلد را هم درست کن'), false);
+  assert.strictEqual(app.wantsImageRequest('تصویر گزارش فروش را بساز'), false);
+  // a draw that names a subject is still an image request
+  assert.strictEqual(app.wantsImageRequest('یک طرح از یک گربه بکش'), true);
+  assert.strictEqual(app.wantsImageRequest('یک عکس از غروب دریا بساز'), true);
+});
+
+test('the image guard never changes a visible letter', () => {
+  const raw = 'یک طرح کسب‌وکار بساز و تصویر جلد را هم درست کن';
+  const visible = (t) => Array.from(t).filter((c) => !/[\u200c\u200b\s]/.test(c)).join('');
+  assert.strictEqual(visible(app.neutralizeImageTriggers(raw)), visible(raw));
+});
+
 test('neutralizer strips English triggers outside code', () => {
   const out = app.neutralizeImageTriggers('please create a plan and generate notes');
   assert.ok(!/(?:create|generate)/i.test(out.replace(/[\u200b]/g, ' ')));

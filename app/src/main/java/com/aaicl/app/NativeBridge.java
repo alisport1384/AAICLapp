@@ -19,8 +19,14 @@ import android.webkit.WebView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -53,6 +59,7 @@ public final class NativeBridge {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newFixedThreadPool(2);
     private final ExecutorService single = Executors.newSingleThreadExecutor();
+    private final ExecutorService http = Executors.newFixedThreadPool(4);
 
     private TextToSpeech tts;
     private boolean ttsReady;
@@ -190,6 +197,18 @@ public final class NativeBridge {
         final JSONObject p = params;
         if (method.startsWith("tts.") || method.startsWith("device.") || method.startsWith("mic.") || method.startsWith("pick.") || method.equals("share.text") || method.equals("open.url")) {
             main.post(() -> handleFast(requestId, method, p));
+            return;
+        }
+        if (method.startsWith("http.")) {
+            http.execute(() -> {
+                JSONObject result;
+                try {
+                    result = handleHttp(method, p);
+                } catch (Exception e) {
+                    result = error(e);
+                }
+                respond(requestId, result);
+            });
             return;
         }
         io.execute(() -> {
@@ -405,6 +424,10 @@ public final class NativeBridge {
 
     private JSONObject handleBlocking(String method, JSONObject p) throws Exception {
         switch (method) {
+            case "http.request":
+            case "http.get":
+            case "http.post":
+                return handleHttp(method, p);
             case "app.ping":
                 return new JSONObject().put("ok", true).put("pong", System.currentTimeMillis());
             case "store.list":
@@ -558,6 +581,80 @@ public final class NativeBridge {
             // remaining fields are informational only
         }
         return info;
+    }
+
+    // ------------------------------------------------------------------ native HTTP
+    // Requests made from the WebView are subject to CORS. The service answers the
+    // image endpoints without an Access-Control-Allow-Origin header, so the browser
+    // drops those responses before the page can read them. A native request is not
+    // subject to CORS, so the app performs its API calls here and returns the body.
+    private static final int HTTP_CONNECT_TIMEOUT_MS = 20000;
+    private static final int HTTP_READ_TIMEOUT_MS = 300000;
+    private static final int HTTP_MAX_BYTES = 24 * 1024 * 1024;
+
+    private JSONObject handleHttp(String method, JSONObject p) throws Exception {
+        String url = p.optString("url", "");
+        String verb = p.optString("method", "GET").toUpperCase(Locale.ROOT);
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            return new JSONObject().put("error", "نشانی درخواست معتبر نیست.");
+        }
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod(verb);
+            conn.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(HTTP_READ_TIMEOUT_MS);
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Accept", "application/json");
+            JSONObject headers = p.optJSONObject("headers");
+            if (headers != null) {
+                Iterator<String> keys = headers.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    conn.setRequestProperty(key, headers.optString(key, ""));
+                }
+            }
+            String body = p.optString("body", "");
+            byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
+            if (p.has("bodyBase64") && !p.optString("bodyBase64", "").isEmpty()) {
+                bodyBytes = Base64.decode(p.optString("bodyBase64", ""), Base64.DEFAULT);
+            }
+            if (!"GET".equals(verb) && !"HEAD".equals(verb)) {
+                conn.setDoOutput(true);
+            }
+            int status = conn.getResponseCode();
+            InputStream stream = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String text = "";
+            if (stream != null) {
+                try (InputStream in = stream) {
+                    text = readBody(in, HTTP_MAX_BYTES);
+                }
+            }
+            JSONObject out = new JSONObject();
+            out.put("status", status);
+            out.put("ok", status >= 200 && status < 300);
+            out.put("text", text);
+            return out;
+        } catch (Exception e) {
+            JSONObject out = error(e);
+            out.put("status", 0);
+            out.put("ok", false);
+            return out;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String readBody(InputStream in, int maxBytes) throws Exception {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[8192];
+        int read;
+        while ((read = in.read(chunk)) > 0) {
+            if (buffer.size() + read > maxBytes) throw new IllegalStateException("پاسخ سرویس بیش از حد بزرگ است.");
+            buffer.write(chunk, 0, read);
+        }
+        return new String(buffer.toByteArray(), StandardCharsets.UTF_8);
     }
 
     // ------------------------------------------------------------------ plumbing
