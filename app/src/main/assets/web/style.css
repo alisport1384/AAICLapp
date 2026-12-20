@@ -418,9 +418,12 @@ a { color: var(--accent); text-decoration: none; }
     box-shadow: var(--shadow); border-inline-end: 1px solid var(--line-strong);
   }
   html[dir="rtl"] .sidebar { transform: translateX(100%); }
+  html[dir="rtl"] .sidebar.open { transform: translateX(0); }
   .sidebar.open { transform: translateX(0); }
+  .sidebar { z-index: 55; max-width: 84vw; }
   .menu-btn { display: grid; }
-  .mode-toggle { display: none; }
+  .mode-toggle { max-width: none; }
+  .mode-toggle button { padding: 7px 6px; font-size: 11.5px; }
   .tool-grid { grid-template-columns: 1fr; }
   .suggestions { grid-template-columns: 1fr; }
   .model-chip small { display: none; }
@@ -436,3 +439,23 @@ a { color: var(--accent); text-decoration: none; }
 @media (prefers-reduced-motion: reduce) {
   * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
+
+/* ---------------------------------------------------------------- storage view */
+.storage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+.stat-card { padding: 12px; border-radius: 14px; background: rgba(148, 180, 255, 0.05); border: 1px solid var(--line); }
+.stat-card b { display: block; font-size: 18px; font-weight: 700; }
+.stat-card span { display: block; font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+.meter { height: 8px; border-radius: 999px; background: rgba(148, 180, 255, 0.1); overflow: hidden; margin: 10px 0 4px; }
+.meter i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent-2), var(--accent)); border-radius: 999px; }
+.space-row { display: flex; align-items: center; gap: 10px; padding: 9px 4px; border-bottom: 1px solid var(--line); }
+.space-row:last-child { border-bottom: 0; }
+.space-row .s-meta { flex: 1; min-width: 0; }
+.space-row .s-meta b { display: block; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.space-row .s-meta span { display: block; font-size: 11px; color: var(--muted); }
+.space-row .row { margin: 0; flex-wrap: nowrap; }
+.empty-cta { display: flex; flex-direction: column; align-items: center; gap: 14px; margin: auto; text-align: center; padding: 30px 20px; max-width: 460px; }
+.empty-cta .btn { min-width: 190px; }
+
+/* the workspace toolbar has five actions; on a phone it scrolls sideways instead of wrapping labels */
+#view-files .row { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
+#view-files .row .btn { white-space: nowrap; flex: 0 0 auto; }

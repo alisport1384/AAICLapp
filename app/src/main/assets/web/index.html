@@ -26,8 +26,10 @@
     </div>
 
     <nav class="side-nav" id="sideNav">
+      <button class="nav-item" data-view="chat" type="button"><span class="ico">💬</span> گفتگو</button>
       <button class="nav-item" data-view="tools" type="button"><span class="ico">🧰</span> ابزارها</button>
       <button class="nav-item" data-view="files" type="button"><span class="ico">🗂</span> فضای کاری</button>
+      <button class="nav-item" data-view="storage" type="button"><span class="ico">💾</span> ذخیره‌سازی</button>
       <button class="nav-item" data-view="models" type="button"><span class="ico">📡</span> وضعیت مدل</button>
       <button class="nav-item" data-view="settings" type="button"><span class="ico">⚙️</span> تنظیمات</button>
     </nav>
@@ -40,6 +42,7 @@
         <b id="topTitle">AAICL</b>
         <span id="topSub">فضای هوشمند شخصی</span>
       </div>
+      <button class="icon-btn" id="btnQuickNew" type="button" aria-label="فضای جدید" title="فضای جدید">＋</button>
       <div class="model-chip" id="modelChip" title="وضعیت مدل">
         <span class="dot"></span>
         <span id="modelChipText">وضعیت مدل: —</span>
@@ -138,6 +141,7 @@
             <button class="btn sm" id="btnFilesUp" type="button">↑ پوشهٔ بالاتر</button>
             <button class="btn sm" id="btnFileNew" type="button">＋ فایل جدید</button>
             <button class="btn sm" id="btnFolderNew" type="button">＋ پوشه جدید</button>
+            <button class="btn sm" id="btnFileUpload" type="button">⬆ افزودن فایل</button>
             <button class="btn sm ghost" id="btnFilesRefresh" type="button">↻ بازخوانی</button>
           </div>
           <div class="file-list" id="fileList"></div>
@@ -153,6 +157,38 @@
             <button class="btn sm ghost" id="btnFileClose" type="button">بستن</button>
             <button class="btn sm danger" id="btnFileDelete" type="button">حذف</button>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- storage view -->
+    <section class="view" id="view-storage">
+      <div class="page">
+        <div class="page-head">
+          <h2>ذخیره‌سازی</h2>
+          <p>همهٔ فضاها، گفتگوها و فایل‌ها روی حافظهٔ همین دستگاه می‌مانند.</p>
+        </div>
+        <div class="card">
+          <h3>وضعیت حافظه</h3>
+          <div class="storage-grid" id="storageStats"></div>
+          <div class="meter"><i id="storageMeter" style="width:0%"></i></div>
+          <div class="out" id="storageDeviceLine"></div>
+          <div class="row">
+            <button class="btn primary sm" id="btnStorageNew" type="button">＋ فضای جدید</button>
+            <button class="btn sm" id="btnStorageRefresh" type="button">↻ بازخوانی</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>فضاها</h3>
+          <div id="storageSpaces"></div>
+        </div>
+        <div class="card">
+          <h3>پشتیبان‌گیری</h3>
+          <div class="row">
+            <button class="btn sm" id="btnStorageBackup" type="button">تهیهٔ پشتیبان</button>
+            <button class="btn sm ghost" id="btnStorageRestore" type="button">بازیابی از فایل</button>
+          </div>
+          <div class="out" id="storageBackupOut"></div>
         </div>
       </div>
     </section>
@@ -226,6 +262,15 @@
             <button class="btn sm ghost" id="btnBackupImport" type="button">بازیابی از فایل</button>
           </div>
           <div class="out" id="backupOut"></div>
+        </div>
+
+        <div class="card">
+          <h3>اتصال API</h3>
+          <div class="out" id="apiInfo"></div>
+          <div class="row">
+            <button class="btn sm" id="btnCopyEndpoint" type="button">کپی نشانی چت</button>
+            <button class="btn sm ghost" id="btnCopyCurl" type="button">کپی نمونهٔ curl</button>
+          </div>
         </div>
 
         <div class="card">

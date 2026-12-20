@@ -470,6 +470,21 @@ public final class WorkspaceStore {
         return stats;
     }
 
+    /** Total bytes used by every space's files, for the storage screen. */
+    public long totalBytes() {
+        long total = 0;
+        synchronized (lock) {
+            File[] files = clonesRoot.listFiles((d, n) -> n.endsWith(".json"));
+            if (files == null) return 0;
+            for (File file : files) {
+                String id = file.getName().substring(0, file.getName().length() - 5);
+                if (!PathPolicy.isSafeCloneId(id)) continue;
+                total += stats(id).bytes;
+            }
+        }
+        return total;
+    }
+
     private void statsInto(File dir, Stats stats) {
         File[] children = dir.listFiles();
         if (children == null) return;

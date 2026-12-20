@@ -198,6 +198,30 @@
         case 'device.info':
           return resolve({ versionName: 'preview', versionCode: 0, sdk: 0, manufacturer: 'browser', model: 'preview',
             package: 'preview', abis: [], ttsReady: false });
+        case 'storage.info': {
+          var used = 0, spaces = clones.length;
+          Object.keys(files).forEach(function (id) {
+            Object.keys(files[id] || {}).forEach(function (pth) { used += String(files[id][pth] || '').length; });
+          });
+          var nav = (typeof navigator !== 'undefined' && navigator.storage && navigator.storage.estimate) ? navigator.storage.estimate() : null;
+          if (nav && nav.then) {
+            return nav.then(function (est) {
+              return resolve({ totalBytes: Number(est.quota || 0), freeBytes: Math.max(0, Number(est.quota || 0) - Number(est.usage || 0)), spaces: spaces, appBytes: used });
+            }, function () { return resolve({ spaces: spaces, appBytes: used }); });
+          }
+          return resolve({ spaces: spaces, appBytes: used });
+        }
+        case 'backup.saveFile': {
+          try {
+            var blob = new Blob([params.json || ''], { type: 'application/json' });
+            var url = URL.createObjectURL(blob);
+            var a = document.createElement('a');
+            a.href = url; a.download = 'aaiicl-backup.json';
+            document.body.appendChild(a); a.click();
+            setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 1500);
+            return resolve({ ok: true, name: a.download, bytes: String(params.json || '').length });
+          } catch (e) { return resolve({ error: 'ذخیرهٔ فایل در این محیط ممکن نیست.' }); }
+        }
         case 'tts.isReady': return resolve({ ready: !!window.speechSynthesis, initializing: false });
         case 'tts.voices':
           return resolve({ ready: !!window.speechSynthesis, voices: (window.speechSynthesis ? window.speechSynthesis.getVoices() : [])
@@ -783,6 +807,7 @@
     voice: lsGet('aaicl.voice', ''),
     voiceRate: Number(lsGet('aaicl.voiceRate', 1)) || 1,
     activeView: 'chat',
+    storage: null,
     currentDir: '',
     editingPath: null,
     recorder: null,
@@ -825,11 +850,27 @@
     state.clone.messages = state.clone.messages || [];
     state.currentDir = '';
     state.editingPath = null;
+    lsSet('aaicl.lastSpace', state.clone.id);
     closeSidebar();
     switchView('chat');
     renderChat();
     updateHeader();
     if ($('modelChip')) updateModelChip();
+  }
+
+  // Reopens the space that was open when the app last closed, if it still exists.
+  async function restoreLastSpace() {
+    if (state.clone) return;
+    var lastId = lsGet('aaicl.lastSpace', '');
+    if (!lastId) return;
+    var exists = (state.clones || []).some(function (c) { return c.id === lastId; });
+    if (!exists) { lsSet('aaicl.lastSpace', ''); return; }
+    var res = await nativeCall('store.read', { id: lastId });
+    if (res && res.clone) {
+      state.clone = res.clone;
+      state.clone.messages = state.clone.messages || [];
+      renderCloneList();
+    }
   }
 
   async function newCloneFlow() {
@@ -844,7 +885,14 @@
         var res = await nativeCall('store.create', { name: values.cloneName, prompt: values.clonePrompt || '' });
         if (res.error) { toast(res.error, 'err'); return false; }
         await refreshClones();
-        await openClone(res.clone.id);
+        // a new space opens on its workspace, not on the chat: no message is sent
+        state.clone = res.clone;
+        state.clone.messages = state.clone.messages || [];
+        state.currentDir = '';
+        state.editingPath = null;
+        lsSet('aaicl.lastSpace', state.clone.id);
+        closeSidebar();
+        switchView('files');
         toast('فضا ساخته شد.', 'ok');
         return true;
       }
@@ -861,6 +909,8 @@
       title.textContent = 'ابزارها'; sub.textContent = 'امکانات مدل';
     } else if (state.activeView === 'files') {
       title.textContent = 'فضای کاری'; sub.textContent = state.clone ? state.clone.name : 'بدون فضا';
+    } else if (state.activeView === 'storage') {
+      title.textContent = 'ذخیره‌سازی'; sub.textContent = 'حافظهٔ دستگاه';
     } else if (state.activeView === 'models') {
       title.textContent = 'وضعیت مدل'; sub.textContent = 'شفافیت انتخاب مدل';
     } else if (state.activeView === 'settings') {
@@ -878,9 +928,10 @@
     });
     updateHeader();
     if (view === 'files') renderFiles();
+    if (view === 'storage') renderStorage();
     if (view === 'models') renderModelStatus();
-    if (view === 'settings') renderSettingsValues();
-    if (view === 'chat') setTimeout(scrollChatToEnd, 30);
+    if (view === 'settings') { renderSettingsValues(); renderApiInfo(); }
+    if (view === 'chat') { if (!state.busy) renderChat(); setTimeout(scrollChatToEnd, 30); }
     closeSidebar();
   }
 
@@ -909,13 +960,185 @@
     });
   }
 
+
+  // ------------------------------------------------------------------ api info
+  function renderApiInfo() {
+    var host = $('apiInfo');
+    if (!host) return;
+    if (!config.models.length) { host.textContent = 'مدلی پیکربندی نشده است.'; return; }
+    host.textContent = config.models.map(function (m, i) {
+      return 'مدل ' + fa(i + 1) + '\n' + m.origin + m.path;
+    }).join('\n\n');
+  }
+  function apiCurlSample() {
+    if (!config.models.length) return '';
+    var m = config.models[0];
+    return 'curl -X POST "' + m.origin + m.path + '" \\\n' +
+      '  -H "Authorization: Bearer <API_KEY>" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      "  -d '{\"message\":\"سلام\",\"mode\":\"normal\"}'";
+  }
+
+  // ------------------------------------------------------------------ storage
+  var STORAGE_PER_SPACE_LIMIT = 24 * 1024 * 1024;
+
+  async function fetchStorage() {
+    var list = await nativeCall('store.list', {});
+    var clones = list.clones || [];
+    var total = { spaces: clones.length, messages: 0, files: 0, bytes: 0 };
+    var rows = [];
+    for (var i = 0; i < clones.length; i++) {
+      var c = clones[i];
+      var st = await nativeCall('fs.stats', { id: c.id });
+      var files = Number(st.files || 0), folders = Number(st.folders || 0), bytes = Number(st.bytes || 0);
+      total.messages += Number(c.messages || 0);
+      total.files += files;
+      total.bytes += bytes;
+      rows.push({ id: c.id, name: c.name, messages: Number(c.messages || 0), files: files,
+        folders: folders, bytes: bytes, updatedAt: c.updatedAt });
+    }
+    state.storage = { total: total, rows: rows };
+    return state.storage;
+  }
+
+  async function renderStorage() {
+    var statsHost = $('storageStats');
+    if (!statsHost) return;
+    statsHost.innerHTML = '<div class="stat-card"><b>…</b><span>در حال خواندن</span></div>';
+    var data = await fetchStorage();
+    var t = data.total;
+    statsHost.innerHTML =
+      '<div class="stat-card"><b>' + fa(t.spaces) + '</b><span>فضا</span></div>' +
+      '<div class="stat-card"><b>' + fa(t.messages) + '</b><span>پیام</span></div>' +
+      '<div class="stat-card"><b>' + fa(t.files) + '</b><span>فایل</span></div>' +
+      '<div class="stat-card"><b>' + fmtBytes(t.bytes) + '</b><span>حجم فایل‌ها</span></div>';
+    var usedPct = Math.min(100, Math.round((t.bytes / (STORAGE_PER_SPACE_LIMIT * Math.max(1, t.spaces))) * 100));
+    var meter = $('storageMeter');
+    if (meter) meter.style.width = usedPct + '%';
+    var live = async function (info) {
+      var line = $('storageDeviceLine');
+      if (!line) return;
+      var free = Number(info.freeBytes || info.availableBytes || 0);
+      var totalB = Number(info.totalBytes || 0);
+      line.textContent = 'حافظهٔ دستگاه: ' + (totalB ? fmtBytes(totalB) : '—') +
+        ' · آزاد: ' + (free ? fmtBytes(free) : '—') +
+        '\nفضاهای اپ: ' + fa(t.spaces) + ' · سقف هر فضا برای فایل‌ها: ' + fmtBytes(STORAGE_PER_SPACE_LIMIT);
+    };
+    try { var info = await nativeCall('storage.info', {}); live(info || {}); }
+    catch (e) {
+      var line2 = $('storageDeviceLine');
+      if (line2) line2.textContent = 'فضاهای اپ: ' + fa(t.spaces) + ' · سقف هر فضا برای فایل‌ها: ' + fmtBytes(STORAGE_PER_SPACE_LIMIT);
+    }
+    var host = $('storageSpaces');
+    if (!host) return;
+    if (!data.rows.length) {
+      host.innerHTML = '<div style="padding:10px;color:var(--muted);font-size:12.5px">هنوز فضایی ساخته نشده است.</div>';
+      return;
+    }
+    host.innerHTML = data.rows.map(function (r) {
+      return '<div class="space-row" data-space="' + esc(r.id) + '">' +
+        '<span class="clone-avatar">' + esc((r.name || 'ف').trim().charAt(0)) + '</span>' +
+        '<span class="s-meta"><b>' + esc(r.name) + '</b><span>' + fa(r.messages) + ' پیام · ' +
+        fa(r.files) + ' فایل · ' + fmtBytes(r.bytes) + ' · ' + timeAgo(r.updatedAt) + '</span></span>' +
+        '<span class="row">' +
+        '<button class="btn sm ghost" data-space-open="' + esc(r.id) + '" type="button">باز</button>' +
+        '<button class="btn sm ghost" data-space-rename="' + esc(r.id) + '" type="button">تغییر نام</button>' +
+        '<button class="btn sm danger" data-space-delete="' + esc(r.id) + '" type="button">حذف</button>' +
+        '</span></div>';
+    }).join('');
+  }
+
+  function renameSpaceFlow(id) {
+    var current = (state.storage && state.storage.rows || []).filter(function (r) { return r.id === id; })[0];
+    openSheet({
+      title: 'تغییر نام فضا',
+      fields: [{ id: 'spaceName', label: 'نام فضا', value: current ? current.name : '' }],
+      submitText: 'ذخیره',
+      onSubmit: async function (values) {
+        var res = await nativeCall('store.update', { id: id, name: values.spaceName || '' });
+        if (res && res.error) { toast(res.error, 'err'); return false; }
+        if (state.clone && state.clone.id === id) { state.clone.name = values.spaceName || state.clone.name; updateHeader(); }
+        await refreshClones();
+        await renderStorage();
+        toast('نام تغییر کرد.', 'ok');
+        return true;
+      }
+    });
+  }
+
+  function deleteSpaceFlow(id) {
+    var current = (state.storage && state.storage.rows || []).filter(function (r) { return r.id === id; })[0];
+    openSheet({
+      title: 'حذف فضا',
+      bodyHtml: '<p style="margin:0;font-size:13px;color:var(--text-2)">فضای «' + esc(current ? current.name : '') +
+        '» با همهٔ فایل‌ها و گفتگوهایش از دستگاه حذف شود؟ این کار برگشت‌پذیر نیست.</p>',
+      submitText: 'حذف کن',
+      danger: true,
+      onSubmit: async function () {
+        var res = await nativeCall('store.delete', { id: id });
+        if (res && res.error) { toast(res.error, 'err'); return false; }
+        if (state.clone && state.clone.id === id) { state.clone = null; lsSet('aaicl.lastSpace', ''); renderChat(); updateHeader(); }
+        await refreshClones();
+        await renderStorage();
+        toast('فضا حذف شد.', 'ok');
+      }
+    });
+  }
+
+  async function exportBackupFlow(outId) {
+    var out = $(outId);
+    if (out) out.textContent = 'در حال تهیه…';
+    var res = await nativeCall('backup.export', {});
+    if (res.error) { if (out) out.textContent = res.error; return; }
+    var size = fmtBytes((res.json || '').length);
+    if (nativeAvailable()) {
+      // through Android's own save dialog, so the file lands wherever the user wants
+      var done = new Promise(function (resolve) {
+        var settled = false;
+        onNativeEvent('backup', function handler(payload) {
+          if (settled) return; settled = true;
+          if (!payload || payload.cancelled) resolve(null);
+          else if (payload.error) { if (out) out.textContent = payload.error; resolve(null); }
+          else { if (out) out.textContent = 'پشتیبان ذخیره شد (' + size + ')'; resolve(payload); }
+        });
+        setTimeout(function () { if (!settled) { settled = true; resolve(null); } }, 120000);
+      });
+      var saved = await nativeCall('backup.saveFile', { json: res.json });
+      if (saved && saved.error) { if (out) out.textContent = saved.error; return; }
+      await done;
+      return;
+    }
+    var dl = await nativeCall('backup.saveFile', { json: res.json });
+    if (out) out.textContent = (dl && dl.error) ? dl.error : ('پشتیبان ساخته شد (' + size + ')');
+  }
+
+  function importBackupFlow(outId) {
+    var out = $(outId);
+    onNativeEvent('pick', async function handler(payload) {
+      if (payload.kind !== 'document') return;
+      if (payload.cancelled) return;
+      if (payload.error) { if (out) out.textContent = payload.error; return; }
+      var res = await nativeCall('backup.import', { json: payload.content });
+      if (out) out.textContent = res.error ? res.error : 'بازیابی انجام شد: ' + fa(res.imported || 0) + ' فضا';
+      await refreshClones();
+      await renderStorage();
+    });
+    nativeCall('pick.document', {});
+  }
+
   // ------------------------------------------------------------------ chat rendering
   function renderChat() {
     var host = $('chatScroll');
     var messages = (state.clone && state.clone.messages) || [];
     if (!state.clone) {
-      host.innerHTML = '<div class="empty-state"><div class="glyph">✦</div><h2>آماده‌ای؟</h2>' +
-        '<p>یک فضا بساز تا گفتگو، فایل‌ها و فضای کاری‌ات روی همین دستگاه ذخیره شود.</p></div>';
+      host.innerHTML = '<div class="empty-cta"><div class="glyph">✦</div><h2>هنوز فضایی نداری</h2>' +
+        '<p style="margin:0;color:var(--muted);font-size:13.5px;line-height:1.9">یک فضا بساز تا گفتگو، فایل‌ها و حافظهٔ کلون روی همین دستگاه ذخیره شود.</p>' +
+        '<button class="btn primary" id="btnEmptyNew" type="button">＋ ساخت فضای جدید</button>' +
+        '<button class="btn ghost" id="btnEmptyOpen" type="button">باز کردن فضای موجود</button></div>';
+      var nb = $('btnEmptyNew');
+      if (nb) nb.onclick = newCloneFlow;
+      var ob = $('btnEmptyOpen');
+      if (ob) ob.onclick = function () { openSidebar(); };
       return;
     }
     if (!messages.length) {
@@ -1830,6 +2053,34 @@
         }
       });
     };
+    $('btnFileUpload').onclick = function () {
+      if (!state.clone) { toast('اول یک فضا بساز.', 'err'); return; }
+      if (nativeAvailable()) {
+        onNativeEvent('pick', async function handler(payload) {
+          if (payload.kind !== 'document' || payload.cancelled || payload.error) return;
+          var name = cleanToolPath(payload.name || ('file-' + Date.now() + '.txt')).split('/').pop();
+          var path = (state.currentDir ? state.currentDir + '/' : '') + name;
+          var res = await nativeCall('fs.write', { id: state.clone.id, path: path, content: payload.content || '', append: false });
+          if (res.error) { toast(res.error, 'err'); return; }
+          toast('فایل افزوده شد.', 'ok');
+          renderFiles();
+        });
+        nativeCall('pick.document', {});
+        return;
+      }
+      openSheet({
+        title: 'افزودن فایل',
+        fields: [{ id: 'upName', label: 'نام فایل', value: 'یادداشت.txt' },
+                 { id: 'upText', label: 'متن فایل', type: 'textarea', value: '' }],
+        submitText: 'ذخیره',
+        onSubmit: async function (v) {
+          var path = (state.currentDir ? state.currentDir + '/' : '') + cleanToolPath(v.upName || 'file.txt');
+          var res = await nativeCall('fs.write', { id: state.clone.id, path: path, content: v.upText || '', append: false });
+          if (res.error) { toast(res.error, 'err'); return false; }
+          toast('فایل افزوده شد.', 'ok'); renderFiles(); return true;
+        }
+      });
+    };
     $('fileList').addEventListener('click', async function (ev) {
       var openBtn = ev.target.closest('[data-file-open]');
       if (openBtn) { openFileForEdit(openBtn.getAttribute('data-file-open')); return; }
@@ -2088,6 +2339,34 @@
       var btn = ev.target.closest('[data-mode]');
       if (btn) setMode(btn.getAttribute('data-mode'));
     });
+    var quickNew = $('btnQuickNew');
+    if (quickNew) quickNew.onclick = newCloneFlow;
+    var stNew = $('btnStorageNew');
+    if (stNew) stNew.onclick = newCloneFlow;
+    var stRef = $('btnStorageRefresh');
+    if (stRef) stRef.onclick = renderStorage;
+    var stBackup = $('btnStorageBackup');
+    if (stBackup) stBackup.onclick = function () { exportBackupFlow('storageBackupOut'); };
+    var stRestore = $('btnStorageRestore');
+    if (stRestore) stRestore.onclick = function () { importBackupFlow('storageBackupOut'); };
+    var stHost = $('storageSpaces');
+    if (stHost) stHost.addEventListener('click', function (ev) {
+      var openBtn = ev.target.closest('[data-space-open]');
+      if (openBtn) { openClone(openBtn.getAttribute('data-space-open')); return; }
+      var renBtn = ev.target.closest('[data-space-rename]');
+      if (renBtn) { renameSpaceFlow(renBtn.getAttribute('data-space-rename')); return; }
+      var delBtn = ev.target.closest('[data-space-delete]');
+      if (delBtn) deleteSpaceFlow(delBtn.getAttribute('data-space-delete'));
+    });
+
+    var copyEp = $('btnCopyEndpoint');
+    if (copyEp) copyEp.onclick = function () {
+      if (!config.models.length) return;
+      copyToClipboard(config.models[0].origin + config.models[0].path, copyEp);
+    };
+    var copyCurl = $('btnCopyCurl');
+    if (copyCurl) copyCurl.onclick = function () { copyToClipboard(apiCurlSample(), copyCurl); };
+
     var clearBtn = $('btnClearChat');
     if (clearBtn) clearBtn.onclick = clearCurrentConversation;
 
@@ -2220,10 +2499,12 @@
     $('btnSpeak').classList.toggle('on', state.autoSpeak);
     await loadConfig();
     await refreshClones();
+    await restoreLastSpace();
     Router.load();
     updateModelChip();
     renderModelStatus();
     switchView('chat');
+    renderChat();
     updateHeader();
     if (!config.models.length) { toast('پیکربندی مدل‌ها را در تنظیمات وارد کن.', 'err'); return; }
     await bootProbe();

@@ -235,6 +235,19 @@ public class MainActivity extends Activity implements NativeBridge.Host {
     }
 
     @Override
+    public void launchSaveBackupPicker(int requestCode) {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/json");
+        intent.putExtra(Intent.EXTRA_TITLE, "aaiicl-backup-" + new java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(new java.util.Date()) + ".json");
+        try {
+            startActivityForResult(intent, requestCode);
+        } catch (Exception e) {
+            bridge.onBackupSaved(null);
+        }
+    }
+
+    @Override
     public void launchImagePicker(int requestCode) {
         Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
         intent.setType("image/*");
@@ -255,6 +268,8 @@ public class MainActivity extends Activity implements NativeBridge.Host {
             bridge.onDocumentPicked(uri);
         } else if (requestCode == NativeBridge.REQUEST_PICK_IMAGE) {
             bridge.onImagePicked(uri);
+        } else if (requestCode == NativeBridge.REQUEST_SAVE_BACKUP) {
+            bridge.onBackupSaved(uri);
         }
     }
 

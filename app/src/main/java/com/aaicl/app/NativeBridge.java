@@ -37,10 +37,13 @@ public final class NativeBridge {
 
         void launchImagePicker(int requestCode);
 
+        void launchSaveBackupPicker(int requestCode);
+
         void requestMicrophonePermission();
     }
 
     public static final int REQUEST_PICK_DOCUMENT = 4101;
+    public static final int REQUEST_SAVE_BACKUP = 4103;
     public static final int REQUEST_PICK_IMAGE = 4102;
 
     private final Activity activity;
@@ -460,9 +463,71 @@ public final class NativeBridge {
                 return new JSONObject().put("json", store.exportAll());
             case "backup.import":
                 return store.importAll(p.optString("json", ""));
+            case "storage.info":
+                return storageInfo();
+            case "backup.saveFile": {
+                pendingBackup = p.optString("json", "");
+                if (host == null) return new JSONObject().put("error", "ذخیره‌سازی فایل در این محیط ممکن نیست.");
+                host.launchSaveBackupPicker(REQUEST_SAVE_BACKUP);
+                return new JSONObject().put("requested", true);
+            }
             default:
                 return new JSONObject().put("error", "متد ناشناخته: " + method);
         }
+    }
+
+    /** Device storage numbers plus the space the app itself uses. */
+    private JSONObject storageInfo() {
+        JSONObject info = new JSONObject();
+        try {
+            java.io.File dir = activity.getFilesDir();
+            android.os.StatFs stat = new android.os.StatFs(dir.getPath());
+            long free = stat.getAvailableBytes();
+            long total = stat.getTotalBytes();
+            info.put("freeBytes", free);
+            info.put("totalBytes", total);
+            info.put("filesDir", dir.getAbsolutePath());
+        } catch (Exception ignored) {
+            // storage numbers are informational only
+        }
+        try {
+            info.put("spaces", store.listClones().length());
+            info.put("appBytes", store.totalBytes());
+        } catch (Exception ignored) {
+            // remaining fields are informational only
+        }
+        return info;
+    }
+
+    private String pendingBackup = "";
+
+    /** Writes the pending backup JSON to a file the user picked. */
+    public void onBackupSaved(Uri uri) {
+        if (uri == null) {
+            emitSimpleEvent("backup", "cancelled", true);
+            return;
+        }
+        final String json = pendingBackup;
+        pendingBackup = "";
+        io.execute(() -> {
+            JSONObject payload = new JSONObject();
+            try (java.io.OutputStream out = activity.getContentResolver().openOutputStream(uri, "wt")) {
+                if (out == null) throw new IllegalStateException("فایل برای نوشتن باز نشد.");
+                out.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.flush();
+                payload.put("ok", true);
+                payload.put("bytes", json.length());
+                payload.put("name", String.valueOf(uri.getLastPathSegment()));
+            } catch (Exception e) {
+                payload = error(e);
+                try {
+                    payload.put("ok", false);
+                } catch (Exception ignored) {
+                    // best effort
+                }
+            }
+            emitEvent("backup", payload);
+        });
     }
 
     private JSONObject deviceInfo() {
