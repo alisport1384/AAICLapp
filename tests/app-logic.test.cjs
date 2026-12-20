@@ -198,6 +198,36 @@ test('the image guard never changes a visible letter', () => {
   assert.strictEqual(visible(app.neutralizeImageTriggers(raw)), visible(raw));
 });
 
+test('an edit request is recognised, a plain question is not', () => {
+  assert.strictEqual(app.wantsImageEdit('پیش‌زمینه را عوض کن'), true);
+  assert.strictEqual(app.wantsImageEdit('رنگ سیب را به سبز تغییر بده'), true);
+  assert.strictEqual(app.wantsImageEdit('این تصویر را به یک گربه تبدیل کن'), true);
+  assert.strictEqual(app.wantsImageEdit('change the background to blue'), true);
+  assert.strictEqual(app.wantsImageEdit('این تصویر چه چیزی است؟'), false);
+  assert.strictEqual(app.wantsImageEdit('این تصویر را توضیح بده.'), false);
+  assert.strictEqual(app.wantsImageEdit('what is in this picture?'), false);
+  assert.strictEqual(app.wantsImageEdit(''), false);
+});
+
+test('the edit prompt keeps the caption, adds the change and stays bounded', () => {
+  const prompt = app.buildEditPrompt('A shiny red apple on a wooden table.', 'Change the background to a blue sky');
+  assert.ok(prompt.includes('A shiny red apple'));
+  assert.ok(prompt.includes('blue sky'));
+  assert.ok(/Keep the same subject/.test(prompt));
+  assert.ok(prompt.length < 2100);
+  const long = app.buildEditPrompt('x'.repeat(5000), 'y'.repeat(5000));
+  assert.ok(long.length < 2100, 'a huge caption must be trimmed');
+});
+
+test('image data urls and file names are parsed safely', () => {
+  const p = app.dataUrlParts('data:image/png;base64,AAAA');
+  assert.strictEqual(p.mime, 'image/png');
+  assert.strictEqual(p.ext, 'png');
+  assert.strictEqual(p.base64, 'AAAA');
+  assert.strictEqual(app.dataUrlParts('nope'), null);
+  assert.ok(/^image-\d{8}-\d{6}\.EXT$/.test(app.imageFileName('image')));
+});
+
 test('neutralizer strips English triggers outside code', () => {
   const out = app.neutralizeImageTriggers('please create a plan and generate notes');
   assert.ok(!/(?:create|generate)/i.test(out.replace(/[\u200b]/g, ' ')));

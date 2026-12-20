@@ -72,6 +72,12 @@
     eventListeners[name] = eventListeners[name] || [];
     eventListeners[name].push(fn);
   }
+  function offNativeEvent(name, fn) {
+    var list = eventListeners[name];
+    if (!list) return;
+    var at = list.indexOf(fn);
+    if (at >= 0) list.splice(at, 1);
+  }
   function nativeAvailable() { return !!(window.AAICLNative && window.AAICLNative.call); }
 
   function nativeCall(method, params) {
@@ -1536,12 +1542,25 @@
       round++;
       var timeout = 120000;
       if (attachedImage && round === 1 && !visionDone) {
-        // route the first turn of an image message through the vision endpoint
-        var visionOutcome = await callVisionEndpoint(userText || 'این تصویر را تحلیل کن.', attachedImage);
-        if (!visionOutcome.ok) return visionOutcome;
-        visionNote = String(visionOutcome.text || '');
-        if (visionOutcome.image) images.push(visionOutcome.image);
         visionDone = true;
+        if (wantsImageEdit(userText)) {
+          // an edit request on an attached photo: describe it, translate the wish, redraw
+          onTool('ویرایش تصویر: بررسی عکس…', true);
+          var edited = await editImageRequest(attachedImage, userText, function (step) { onTool(step, true); });
+          if (!edited.ok) return { ok: false, error: edited.error || 'ویرایش تصویر انجام نشد.' };
+          images.push(edited.image);
+          visionNote = 'عکس پیوست‌شده: ' + edited.caption + '\nتصویر تازه بر اساس این توصیف و این تغییر ساخته شد: ' + edited.english;
+          if (state.clone) {
+            var keptChatEdit = await saveImageToWorkspace(edited.image, 'images');
+            if (keptChatEdit.ok) onTool('ذخیره شد: ' + keptChatEdit.path, true);
+          }
+        } else {
+          // route the first turn of an image message through the vision endpoint
+          var visionOutcome = await callVisionEndpoint(userText || 'این تصویر را تحلیل کن.', attachedImage);
+          if (!visionOutcome.ok) return visionOutcome;
+          visionNote = String(visionOutcome.text || '');
+          if (visionOutcome.image) images.push(visionOutcome.image);
+        }
       }
       var builtMessage = buildOutgoingMessage(currentText, transcript, visionNote);
       var res = await Router.request(function (model) {
@@ -1646,6 +1665,98 @@
     return { ok: true, text: String(data.answer || ''), image: data.image || '' };
   }
 
+  // ------------------------------------------------------------------ image editing
+  // The service has no image-to-image model: it can only describe a picture and
+  // then draw a new one from a text prompt. To honour "edit this photo the way I
+  // asked", the app reads the picture in English (the vision model mangles Persian
+  // questions), translates the request into English, and asks for a new picture
+  // that starts from that exact description and applies only the change. The result
+  // is a fresh picture, not a pixel edit of the original; the app never claims more.
+  var EDIT_VERBS = /(ویرایش|ادیت|تغییر\s*بده|عوض\s*کن|تغییر\s*بده|عوضش|اصلاح\s*کن|بچرخان|ببر\s*و|اضافه\s*کن|حذف\s*کن|جایگزین|تبدیل\s*کن|رنگش|پاک\s*کن|بزرگ\s*تر|کوچک\s*تر|edit|change|replace|remove|add|swap|make it|convert|turn (?:it|this)? ?into|retouch|enhance|restyle|fix)/i;
+
+  function wantsImageEdit(text) {
+    var t = String(text || '');
+    return EDIT_VERBS.test(t);
+  }
+
+  function describePhotoMaxChars() { return 2200; }
+
+  function buildEditPrompt(caption, englishRequest) {
+    var cap = String(caption || '').trim().replace(/\s+/g, ' ');
+    var change = String(englishRequest || '').trim().replace(/\s+/g, ' ');
+    if (cap.length > 1400) cap = cap.slice(0, 1400);
+    if (change.length > 500) change = change.slice(0, 500);
+    return cap + ' Apply only this change: ' + change +
+      '. Keep the same subject, colours, framing, composition, perspective and lighting direction. Photograph.';
+  }
+
+  async function translateRequestToEnglish(text) {
+    var fa = /[\u0600-\u06FF]/.test(String(text || ''));
+    if (!fa) return String(text || '').trim();
+    var res = await Router.request(function (model) {
+      return { url: model.origin + '/translate', init: {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+        body: JSON.stringify({ text: String(text), target_lang: 'en' }) } };
+    }, { timeout: 90000 });
+    if (!res.ok || (res.data && res.data.error)) return String(text || '').trim();
+    return String((res.data && res.data.translation) || text).trim();
+  }
+
+  /** Captions a picture in English, descends from the given question when possible. */
+  async function captionImage(dataUrl, hint) {
+    var question = hint
+      ? 'Then answer this about the image: ' + hint
+      : 'Describe this photo in English. Be specific about the main subject, its colours, the background and the lighting.';
+    var res = await Router.request(function (model) {
+      return { url: model.origin + '/analyze-image', init: {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+        body: JSON.stringify({ question: question, image: dataUrl }) } };
+    }, { timeout: 120000 });
+    if (!res.ok || (res.data && res.data.error)) {
+      return { ok: false, error: (res.error || (res.data && res.data.error) || 'تحلیل تصویر انجام نشد.') };
+    }
+    return { ok: true, caption: String((res.data && res.data.answer) || '').trim() };
+  }
+
+  async function generateImageFromPrompt(prompt) {
+    var res = await Router.request(function (model) {
+      return { url: model.origin + '/generate-image', init: {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
+        body: JSON.stringify({ prompt: prompt }) } };
+    }, { timeout: 150000 });
+    if (!res.ok || (res.data && res.data.error)) {
+      return { ok: false, error: (res.error || (res.data && res.data.error) || 'ساخت تصویر انجام نشد.') };
+    }
+    var image = String((res.data && res.data.image) || '');
+    if (!image) return { ok: false, error: 'تصویری برنگشت.' };
+    return { ok: true, image: image };
+  }
+
+  /** Full edit: caption the source, translate the wish, render a new picture. */
+  async function editImageRequest(dataUrl, requestText, onProgress) {
+    var progress = onProgress || function () {};
+    progress('در حال بررسی تصویر…');
+    var described = await captionImage(dataUrl);
+    if (!described.ok) return { ok: false, error: described.error };
+    progress('در حال ترجمهٔ درخواست…');
+    var english = await translateRequestToEnglish(requestText);
+    progress('در حال ساخت تصویر جدید…');
+    var prompt = buildEditPrompt(described.caption, english);
+    var drawn = await generateImageFromPrompt(prompt);
+    if (!drawn.ok) return { ok: false, error: drawn.error };
+    return {
+      ok: true,
+      image: drawn.image,
+      caption: described.caption,
+      english: english,
+      prompt: prompt,
+      note: 'تصویر تازه‌ای از روی توصیف دقیق عکس اصلی و درخواست تو ساخته شد؛ مدل سرویس ویرایش پیکسلی ندارد.'
+    };
+  }
+
   async function persistMessages() {
     if (!state.clone) return;
     var res = await nativeCall('store.save', { id: state.clone.id, messages: state.clone.messages });
@@ -1742,7 +1853,7 @@
 
   // ------------------------------------------------------------------ tools view
   var TOOL_TITLES = {
-    image: 'ساخت تصویر', vision: 'تحلیل تصویر', translate: 'ترجمه', knowledge: 'دانش و جستجوی داخلی',
+    image: 'ساخت تصویر', vision: 'تحلیل و ویرایش تصویر', translate: 'ترجمه', knowledge: 'دانش و جستجوی داخلی',
     websearch: 'جستجوی وب', calc: 'ماشین‌حساب دقیق', code: 'اجرای برنامه', colab: 'نوت‌بوک Colab',
     speech: 'گفتار به متن', status: 'سلامت سرویس'
   };
@@ -1762,13 +1873,13 @@
       case 'image':
         return '<div class="field"><label>توصیف تصویر</label><textarea id="toolImagePrompt" placeholder="یک منظره آرام از کوه‌های برفی در سپیده‌دم"></textarea></div>' +
           '<div class="row"><button class="btn primary sm" id="toolImageRun" type="button">ساخت تصویر</button></div>' +
-          '<div class="out" id="toolImageOut"></div><div class="msg-images" id="toolImagePreview"></div>';
+          '<div class="out" id="toolImageOut"></div><div class="msg-images" id="toolImagePreview"></div>' + imageSaveBarHtml('Image');
       case 'vision':
         return '<div class="field"><label>تصویر</label><div class="row"><button class="btn sm" id="toolVisionPick" type="button">انتخاب تصویر</button></div></div>' +
           '<div class="msg-images" id="toolVisionPreview"></div>' +
           '<div class="field"><label>پرسش</label><textarea id="toolVisionQuestion" placeholder="این تصویر را توضیح بده."></textarea></div>' +
-          '<div class="row"><button class="btn primary sm" id="toolVisionRun" type="button">تحلیل تصویر</button></div>' +
-          '<div class="out" id="toolVisionOut"></div><div class="msg-images" id="toolVisionResult"></div>';
+          '<div class="row"><button class="btn primary sm" id="toolVisionRun" type="button">اجرا</button></div>' +
+          '<div class="out" id="toolVisionOut"></div><div class="msg-images" id="toolVisionResult"></div>' + imageSaveBarHtml('Vision');
       case 'translate':
         return '<div class="field"><label>متن</label><textarea id="toolTranslateText" placeholder="متنی که باید ترجمه شود"></textarea></div>' +
           '<div class="field"><label>زبان مقصد</label><select id="toolTranslateLang">' +
@@ -1835,12 +1946,14 @@
         }
         var image = String(res.data.image || '');
         if (!image) { q('#toolImageOut').textContent = 'تصویری برنگشت.'; return; }
+        lastGeneratedImage = image;
         q('#toolImagePreview').innerHTML = '<img src="' + image + '" alt="">';
         if (state.clone) {
-          var saved = await saveDataUrlToWorkspace(image, 'images/generated-' + Date.now() + '.jpg');
-          q('#toolImageOut').textContent = saved ? 'ذخیره شد: ' + saved : '';
+          var kept = await saveImageToWorkspace(image, 'images');
+          q('#toolImageOut').textContent = kept.ok ? 'در فضای کاری ذخیره شد: ' + kept.path : (kept.error || '');
         }
       };
+      bindImageSaveBar(q('#imgSaveBarImage'), function () { return lastGeneratedImage; }, q('#toolImageOut'), 'image');
     } else if (tool === 'vision') {
       q('#toolVisionPick').onclick = function () {
         pickImage(function (payload) {
@@ -1853,9 +1966,26 @@
       q('#toolVisionRun').onclick = async function () {
         var question = q('#toolVisionQuestion').value.trim() || 'این تصویر را توضیح بده.';
         if (!visionImageCache) { toast('اول یک تصویر انتخاب کن.', 'err'); return; }
-        setBusy(q('#toolVisionRun'), true, 'در حال تحلیل…');
+        var editing = wantsImageEdit(question);
+        setBusy(q('#toolVisionRun'), true, editing ? 'در حال ویرایش…' : 'در حال تحلیل…');
         q('#toolVisionOut').textContent = '';
         q('#toolVisionResult').innerHTML = '';
+        lastEditedImage = '';
+        if (editing) {
+          var edited = await editImageRequest(visionImageCache, question, function (step) {
+            q('#toolVisionOut').textContent = step;
+          });
+          setBusy(q('#toolVisionRun'), false, 'تحلیل و ویرایش تصویر');
+          if (!edited.ok) { q('#toolVisionOut').textContent = edited.error || 'ویرایش تصویر انجام نشد.'; return; }
+          lastEditedImage = edited.image;
+          q('#toolVisionResult').innerHTML = '<img src="' + edited.image + '" alt="">';
+          q('#toolVisionOut').textContent = edited.note || '';
+          if (state.clone) {
+            var keptEdit = await saveImageToWorkspace(edited.image, 'images');
+            if (keptEdit.ok) q('#toolVisionOut').textContent += ' ذخیره شد: ' + keptEdit.path;
+          }
+          return;
+        }
         var res = await Router.request(function (model) {
           return { url: model.origin + '/analyze-image', init: {
             method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + model.key },
@@ -1867,8 +1997,16 @@
           return;
         }
         q('#toolVisionOut').textContent = String(res.data.answer || '');
-        if (res.data.image) q('#toolVisionResult').innerHTML = '<img src="' + res.data.image + '" alt="">';
+        if (res.data.image) {
+          lastEditedImage = String(res.data.image);
+          q('#toolVisionResult').innerHTML = '<img src="' + res.data.image + '" alt="">';
+          if (state.clone) {
+            var keptGen = await saveImageToWorkspace(lastEditedImage, 'images');
+            if (keptGen.ok) q('#toolVisionOut').textContent += ' — ذخیره شد: ' + keptGen.path;
+          }
+        }
       };
+      bindImageSaveBar(q('#imgSaveBarVision'), function () { return lastEditedImage || lastGeneratedImage; }, q('#toolVisionOut'), 'image');
     } else if (tool === 'translate') {
       q('#toolTranslateRun').onclick = async function () {
         var text = q('#toolTranslateText').value.trim();
@@ -2009,6 +2147,8 @@
   }
 
   var visionImageCache = null;
+  var lastGeneratedImage = '';
+  var lastEditedImage = '';
 
   function pickImage(cb) {
     var done = false;
@@ -2020,6 +2160,116 @@
     });
     nativeCall('pick.image', {}).then(function (res) {
       if (!res.requested && !done) { done = true; cb({ cancelled: true }); }
+    });
+  }
+
+  function dataUrlParts(dataUrl) {
+    var m = /^data:([^;]+);base64,(.*)$/.exec(String(dataUrl || ''));
+    if (!m) return null;
+    return { mime: m[1], base64: m[2], ext: m[1].indexOf('png') >= 0 ? 'png' : m[1].indexOf('webp') >= 0 ? 'webp' : 'jpg' };
+  }
+
+  function imageFileName(prefix) {
+    var d = new Date();
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return (prefix || 'aaicl') + '-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' +
+      p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.' + 'EXT';
+  }
+
+  /** Saves a picture into the space's workspace (through the app's own storage). */
+  async function saveImageToWorkspace(dataUrl, folder) {
+    var parts = dataUrlParts(dataUrl);
+    if (!parts) return { ok: false, error: 'دادهٔ تصویر معتبر نیست.' };
+    if (!state.clone) return { ok: false, error: 'اول یک فضا بساز.' };
+    var name = imageFileName('image').replace('EXT', parts.ext);
+    var path = (folder || 'images') + '/' + name;
+    var res = await nativeCall('fs.writeBinary', { id: state.clone.id, path: path, base64: parts.base64 });
+    if (res.error) return { ok: false, error: res.error };
+    return { ok: true, path: res.path || path };
+  }
+
+  /** Saves a picture where other phone apps can open it (gallery on Android 10+). */
+  async function saveImageToDevice(dataUrl, prefix) {
+    var parts = dataUrlParts(dataUrl);
+    if (!parts) return { ok: false, error: 'دادهٔ تصویر معتبر نیست.' };
+    var name = imageFileName(prefix).replace('EXT', parts.ext);
+    if (!nativeAvailable()) {
+      // plain browser (preview): hand the file to the browser's download
+      try {
+        var a = document.createElement('a');
+        a.href = dataUrl; a.download = name;
+        document.body.appendChild(a); a.click(); a.remove();
+        return { ok: true, name: name, where: 'دانلود' };
+      } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+    }
+    var res = await nativeCall('file.saveImage', { base64: parts.base64, name: name, mime: parts.mime });
+    if (res.error) return { ok: false, error: res.error };
+    return { ok: true, name: res.name || name, where: res.where || '' };
+  }
+
+  /** Opens the system "save as" dialog so the user picks the folder and the name. */
+  function saveImageAs(dataUrl, prefix) {
+    return new Promise(function (resolve) {
+      var parts = dataUrlParts(dataUrl);
+      if (!parts) { resolve({ ok: false, error: 'دادهٔ تصویر معتبر نیست.' }); return; }
+      var name = imageFileName(prefix).replace('EXT', parts.ext);
+      if (!nativeAvailable()) {
+        // browser preview: plain download
+        try {
+          var a = document.createElement('a');
+          a.href = dataUrl; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+          resolve({ ok: true, name: name, where: 'دانلود مرورگر' });
+        } catch (e) { resolve({ ok: false, error: String((e && e.message) || e) }); }
+        return;
+      }
+      var done = false;
+      function onSaved(payload) {
+        if (done) return;
+        done = true;
+        offNativeEvent('filesave', onSaved);
+        if (payload && payload.cancelled) { resolve({ ok: false, cancelled: true }); return; }
+        if (payload && payload.error) { resolve({ ok: false, error: payload.error }); return; }
+        resolve({ ok: true, name: (payload && payload.name) || name });
+      }
+      onNativeEvent('filesave', onSaved);
+      nativeCall('file.saveImageAs', { base64: parts.base64, name: name, mime: parts.mime }).then(function (res) {
+        if (res && res.error && !done) { done = true; offNativeEvent('filesave', onSaved); resolve({ ok: false, error: res.error }); }
+      });
+    });
+  }
+
+  /** Buttons shown under a picture: save to the space, to the phone, or to a chosen folder. */
+  function imageSaveBarHtml(idSuffix) {
+    return '<div class="row img-save-bar" id="imgSaveBar' + idSuffix + '">' +
+      '<button class="btn sm" data-img-save="space" type="button">ذخیره در فضا</button>' +
+      '<button class="btn sm primary" data-img-save="device" type="button">ذخیره در گوشی</button>' +
+      '<button class="btn sm ghost" data-img-save="as" type="button">ذخیره با نام…</button>' +
+      '</div>';
+  }
+
+  function bindImageSaveBar(root, getDataUrl, outEl, prefix) {
+    if (!root) return;
+    root.addEventListener('click', async function (ev) {
+      var btn = ev.target.closest('[data-img-save]');
+      if (!btn) return;
+      var dataUrl = getDataUrl();
+      if (!dataUrl) { toast('اول یک تصویر ساخته یا انتخاب کن.', 'err'); return; }
+      var mode = btn.getAttribute('data-img-save');
+      setBusy(btn, true, '…');
+      var res;
+      if (mode === 'space') {
+        res = await saveImageToWorkspace(dataUrl);
+        toast(res.ok ? 'در فضای کاری ذخیره شد: ' + res.path : (res.error || 'ذخیره نشد.'), res.ok ? 'ok' : 'err');
+      } else if (mode === 'device') {
+        res = await saveImageToDevice(dataUrl, prefix);
+        toast(res.ok ? 'در ' + (res.where || 'گوشی') + ' ذخیره شد: ' + res.name : (res.error || 'ذخیره نشد.'), res.ok ? 'ok' : 'err');
+      } else {
+        res = await saveImageAs(dataUrl, prefix);
+        if (res.cancelled) { setBusy(btn, false); return; }
+        toast(res.ok ? 'ذخیره شد: ' + res.name : (res.error || 'ذخیره نشد.'), res.ok ? 'ok' : 'err');
+      }
+      if (outEl && res && res.ok) outEl.textContent = 'ذخیره شد: ' + (res.path || res.name || 'تصویر');
+      setBusy(btn, false);
     });
   }
 
@@ -2629,7 +2879,11 @@
       toolSummary: toolSummary,
       fmtBytes: fmtBytes,
       wantsImageRequest: wantsImageRequest,
-      neutralizeImageTriggers: neutralizeImageTriggers
+      neutralizeImageTriggers: neutralizeImageTriggers,
+      wantsImageEdit: wantsImageEdit,
+      buildEditPrompt: buildEditPrompt,
+      dataUrlParts: dataUrlParts,
+      imageFileName: imageFileName
     };
   }
 

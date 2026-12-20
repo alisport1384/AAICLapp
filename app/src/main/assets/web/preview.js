@@ -75,6 +75,7 @@
         return { ok: true, deleted: p.path };
       }
       case 'fs.mkdir': return { ok: true, path: p.path };
+      case 'file.saveImage': return { ok: true, name: p.name || 'aaicl-image.jpg', bytes: String(p.base64 || '').length, where: 'پیش‌نمایش' };
       case 'device.info':
         return { versionName: 'preview', versionCode: 0, sdk: 34, manufacturer: 'browser', model: 'desktop',
           package: 'preview', abis: ['arm64-v8a', 'armeabi-v7a'], ttsReady: true };

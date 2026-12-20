@@ -204,6 +204,9 @@ a { color: var(--accent); text-decoration: none; }
 .msg-images { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 9px; }
 .msg-images img { max-width: min(100%, 340px); border-radius: 13px; border: 1px solid var(--line); display: block; }
 
+.img-save-bar { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
+.img-save-bar .btn { flex: 1 1 auto; min-width: 96px; justify-content: center; }
+
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
 .chip {
   font-size: 11.5px; padding: 4px 10px; border-radius: 999px;

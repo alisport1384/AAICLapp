@@ -46,12 +46,15 @@ public final class NativeBridge {
 
         void launchSaveBackupPicker(int requestCode);
 
+        void launchSaveImagePicker(int requestCode, String name, String mime);
+
         void requestMicrophonePermission();
     }
 
     public static final int REQUEST_PICK_DOCUMENT = 4101;
     public static final int REQUEST_SAVE_BACKUP = 4103;
     public static final int REQUEST_PICK_IMAGE = 4102;
+    public static final int REQUEST_SAVE_IMAGE = 4104;
 
     private final Activity activity;
     private final WebView webView;
@@ -196,6 +199,21 @@ public final class NativeBridge {
             params = new JSONObject();
         }
         final JSONObject p = params;
+        if (method.equals("file.saveImageAs")) {
+            main.post(() -> {
+                pendingImageBase64 = p.optString("base64", "");
+                pendingImageName = p.optString("name", "aaicl-image.jpg");
+                JSONObject result;
+                try {
+                    host.launchSaveImagePicker(REQUEST_SAVE_IMAGE, pendingImageName, p.optString("mime", "image/jpeg"));
+                    result = new JSONObject().put("requested", true);
+                } catch (Exception e) {
+                    result = error(e);
+                }
+                respond(requestId, result);
+            });
+            return;
+        }
         if (method.startsWith("tts.") || method.startsWith("device.") || method.startsWith("mic.") || method.startsWith("pick.") || method.equals("share.text") || method.equals("open.url")) {
             main.post(() -> handleFast(requestId, method, p));
             return;
@@ -471,6 +489,13 @@ public final class NativeBridge {
                 String mime = p.optString("mime", "image/jpeg");
                 return new JSONObject().put("dataUrl", "data:" + mime + ";base64," + Base64.encodeToString(bytes, Base64.NO_WRAP));
             }
+            case "file.saveImage": {
+                byte[] bytes = Base64.decode(p.optString("base64", ""), Base64.DEFAULT);
+                if (bytes.length == 0) throw new IllegalArgumentException("تصویری برای ذخیره نیست.");
+                String name = p.optString("name", "aaicl-image.jpg");
+                String mime = p.optString("mime", "image/jpeg");
+                return saveImageToGallery(name, mime, bytes);
+            }
             case "fs.mkdir":
                 return store.makeDir(p.getString("id"), p.optString("path", ""));
             case "fs.delete":
@@ -500,6 +525,52 @@ public final class NativeBridge {
         }
     }
 
+    /**
+     * Saves an image where the user can find it again with the phone's own apps:
+     * the Pictures collection on API 29+, and the app's pictures folder before that
+     * (no storage permission is required on either path).
+     */
+    private JSONObject saveImageToGallery(String name, String mime, byte[] bytes) throws Exception {
+        String safeName = name.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safeName.isEmpty()) safeName = "aaicl-image.jpg";
+        JSONObject result = new JSONObject();
+        if (Build.VERSION.SDK_INT >= 29) {
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, safeName);
+            values.put(android.provider.MediaStore.Images.Media.MIME_TYPE, mime);
+            values.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_PICTURES + "/AAICL");
+            android.net.Uri target = activity.getContentResolver()
+                    .insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            if (target == null) throw new java.io.IOException("ساخت فایل در گالری ممکن نشد.");
+            try (java.io.OutputStream out = activity.getContentResolver().openOutputStream(target)) {
+                if (out == null) throw new java.io.IOException("نوشتن در گالری ممکن نشد.");
+                out.write(bytes);
+                out.flush();
+            }
+            result.put("ok", true);
+            result.put("name", safeName);
+            result.put("bytes", bytes.length);
+            result.put("where", "گالری تصاویر");
+            result.put("uri", String.valueOf(target));
+            return result;
+        }
+        java.io.File dir = activity.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES);
+        if (dir == null) dir = new java.io.File(activity.getFilesDir(), "pictures");
+        java.io.File folder = new java.io.File(dir, "AAICL");
+        if (!folder.isDirectory() && !folder.mkdirs()) throw new java.io.IOException("ساخت پوشه ممکن نشد.");
+        java.io.File file = new java.io.File(folder, safeName);
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+            out.write(bytes);
+        }
+        result.put("ok", true);
+        result.put("name", safeName);
+        result.put("bytes", bytes.length);
+        result.put("where", folder.getAbsolutePath());
+        result.put("path", file.getAbsolutePath());
+        return result;
+    }
+
     /** Device storage numbers plus the space the app itself uses. */
     private JSONObject storageInfo() {
         JSONObject info = new JSONObject();
@@ -524,6 +595,45 @@ public final class NativeBridge {
     }
 
     private String pendingBackup = "";
+    private String pendingImageBase64 = "";
+    private String pendingImageName = "";
+
+    /** Writes the pending image bytes to the file the user picked. */
+    public void onImageSaved(Uri uri) {
+        if (uri == null) {
+            pendingImageBase64 = "";
+            pendingImageName = "";
+            emitSimpleEvent("filesave", "cancelled", true);
+            return;
+        }
+        final String base64 = pendingImageBase64;
+        final String name = pendingImageName;
+        pendingImageBase64 = "";
+        pendingImageName = "";
+        io.execute(() -> {
+            JSONObject payload = new JSONObject();
+            try {
+                byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+                try (java.io.OutputStream out = activity.getContentResolver().openOutputStream(uri, "wt")) {
+                    if (out == null) throw new IllegalStateException("فایل برای نوشتن باز نشد.");
+                    out.write(bytes);
+                    out.flush();
+                }
+                payload.put("ok", true);
+                payload.put("bytes", bytes.length);
+                payload.put("name", name);
+                payload.put("uri", String.valueOf(uri));
+            } catch (Exception e) {
+                payload = error(e);
+                try {
+                    payload.put("ok", false);
+                } catch (Exception ignored) {
+                    // best effort
+                }
+            }
+            emitEvent("filesave", payload);
+        });
+    }
 
     /** Writes the pending backup JSON to a file the user picked. */
     public void onBackupSaved(Uri uri) {
