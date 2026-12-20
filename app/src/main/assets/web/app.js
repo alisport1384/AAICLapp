@@ -133,9 +133,14 @@
       if (payload && typeof payload.status === 'number' && payload.status > 0) {
         return { status: payload.status, ok: !!payload.ok, text: String(payload.text || '') };
       }
-      var failure = new Error((payload && payload.error) || 'اتصال به سرویس برقرار نشد.');
-      failure.name = payload && payload.timedOut ? 'AbortError' : 'TypeError';
-      throw failure;
+      // a shell that does not implement the request method (desktop preview) stays on fetch
+      if (payload && payload.unsupported) {
+        payload = null;
+      } else {
+        var failure = new Error((payload && payload.error) || 'اتصال به سرویس برقرار نشد.');
+        failure.name = payload && payload.timedOut ? 'AbortError' : 'TypeError';
+        throw failure;
+      }
     }
     var ctrl = new AbortController();
     var timer = setTimeout(function () { ctrl.abort(); }, timeoutMs);

@@ -83,7 +83,7 @@
       case 'tts.speak': return { ok: true };
       case 'tts.stop': return { ok: true };
       case 'app.ping': return { ok: true };
-      default: return { error: 'متد ناشناخته: ' + method };
+      default: return { error: 'متد ناشناخته: ' + method, unsupported: true };
     }
   }
 })();
